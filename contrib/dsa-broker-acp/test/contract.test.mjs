@@ -16,7 +16,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { TURN_HEADER, TURN_FOOTER } from "../shim.mjs";
+import { TURN_HEADER, promptStart, promptEnd } from "../shim.mjs";
 
 const execFile = promisify(execFileCb);
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -108,7 +108,8 @@ test("the real broker: a completed turn verifies, a declined turn is reported un
     const instruction = await take();
     const id = requestIdOf(instruction);
     assert.ok(id, instruction.split("\n")[0]);
-    assert.ok(instruction.includes(TURN_HEADER + "\ncontract prompt one\n" + TURN_FOOTER), "the broker hands over the framed Paseo turn");
+    const nonce = /^--- Paseo prompt ([a-f0-9]{8}):/m.exec(instruction)?.[1];
+    assert.ok(nonce && instruction.includes([TURN_HEADER, promptStart(nonce), "contract prompt one", promptEnd(nonce)].join("\n")), "the broker hands over the framed Paseo turn");
     const resultFile = path.join(root, "result.json");
     await writeFile(resultFile, JSON.stringify({ marker: "DSA_TASK_" + id, result: "contract-ok" }), { mode: 0o600 });
     await inboxRun("complete", "--session", sessionId, "--request", id, "--result-file", resultFile);

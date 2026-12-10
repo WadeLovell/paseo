@@ -146,7 +146,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     continue;
   }
   let data = await call(msg.params?.name, msg.params?.arguments ?? {});
-  if (script().alerts) data = { ...data, claude_alerts: [{ target: "claude-test", request_id: "x", reason: "queued_too_long" }] };
+  if (script().alerts) data = { ...data, claude_alerts: [{ target: "claude-test", request_id: "x", reason: "queued_too_long" }, { target: "claude-other", request_id: "y", reason: "queued_too_long" }] };
   const result =
     typeof data.status === "string"
       ? { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: ["unresolved", "failed"].includes(data.status) }
