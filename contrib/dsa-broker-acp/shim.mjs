@@ -63,15 +63,17 @@ const FRAME_MARKERS = [
 const refused = (answer) => typeof answer?.status !== "string";
 
 // The folded copy used for frame-marker matching: compatibility forms, format characters (zero-width and
-// the like), apostrophe and dash variants and runs of whitespace are all reduced to plain ASCII forms.
+// the like), apostrophe and dash variants, blank fillers and runs of whitespace are all reduced to plain ASCII
+// forms.
 const APOSTROPHES = /[\u2018\u2019\u02B9\u02BC\u2032\u2035\u0060\u00B4\uA78C\u055A]/g;
 const fold = (text) =>
   text
     .replace(APOSTROPHES, "'")
     .normalize("NFKC")
     .replace(APOSTROPHES, "'")
-    .replace(/[\p{Default_Ignorable_Code_Point}\p{M}]/gu, "")
-    .replace(/[\p{Dash}\u2500\u2501\u2043]/gu, "-")
+    .replace(/[\u115F\u1160\u3164\uFFA0\u2800]/g, " ")
+    .replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{M}]/gu, "")
+    .replace(/[\p{Dash}\u2500-\u257F\u2043]/gu, "-")
     .replace(/\s+/g, " ");
 
 // The broker's canonical JSON (turn-contract.mjs): object keys sorted, everything else JSON.stringify.
