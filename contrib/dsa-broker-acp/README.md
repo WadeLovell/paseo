@@ -1,11 +1,12 @@
 # dsa-broker-acp
 
 An Agent Client Protocol (ACP) agent that lets Paseo send work through a durable session broker (the
-`duet-responses-bridge` MCP server) instead of driving Claude Code or Codex directly. Paseo spawns it as a
-custom provider (`extends: "acp"`). Each prompt becomes one broker turn for an owner-allowlisted Claude Code
-session or Codex thread, and the reply Paseo shows is the result the broker stored and verified.
+`duet-responses-bridge` MCP server) instead of driving Claude Code directly. Paseo spawns it as a custom
+provider (`extends: "acp"`). Each prompt becomes one broker turn for an owner-allowlisted Claude Code
+session, and the reply Paseo shows is the result the broker stored and verified.
 
-It is plain Node.js (22.16 or newer) with no dependencies, and it is not an npm workspace.
+It is plain Node.js (22.16 or newer) with no dependencies, and it is not an npm workspace. It runs on macOS
+only, like the broker: both rely on the kernel's exclusive file locks.
 
 ## Why a shim
 
@@ -17,57 +18,102 @@ the broker and its records. This agent goes through the broker, so the broker's 
 - no resends;
 - a result contract with a sha256.
 
+## What the receiving session sees
+
+The broker frames every Claude turn as coming from Duet, under the owner's standing approval for Duet
+turns. A Paseo turn has no such approval. So this agent wraps every prompt in a fixed header that the
+prompt cannot remove. The header:
+- names the turn as a Paseo turn, not from Duet;
+- says it carries no standing Duet approval;
+- tells the session to treat it like a message from a peer session.
+
+It refuses any prompt containing text that imitates the broker's framing or this agent's own. That covers
+the Duet header, the turn-text markers, `DSA_TASK_`, the inbox commands and the Paseo markers.
+
+The owner decides what authority Paseo turns carry. A lasting fix belongs in the broker: it should record
+which channel a turn came in on (stdio or OAuth) and show that to the session.
+
 ## How it talks to the broker
 
-- **The broker child.** The agent starts the broker in its stdio mode, `node <DSA_BROKER_SERVER>` with no
-  `--http`, on the first prompt, and speaks Model Context Protocol (MCP) to it. It calls
-  `claude_send_turn` and `claude_read_result`, or the `codex_` pair.
-- **What the child receives.** Only `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ` and the broker's own
-  state overrides (`DUET_CLAUDE_ROOT`, `DUET_CODEX_ROOT`, `DUET_STATE_DIR`) are passed to it. Paseo's
-  environment is not.
+- **The broker child.** On the first prompt, the agent starts the broker in its stdio mode (`node
+  <server.mjs>`, with no `--http`) and speaks Model Context Protocol (MCP) to it. It calls only
+  `claude_send_turn` and `claude_read_result`.
+- **What the child receives.** A fixed environment:
+  - `HOME`, taken from the user database;
+  - a fixed `PATH`;
+  - `LANG`;
+  - any broker state overrides the config file names.
+
+  Nothing from the agent's own environment is passed on.
+- **Access.** The stdio mode has no OAuth, so it gives the same access as any process running as the
+  owner. Whoever can drive this agent can therefore send turns to its target. See "Who can drive it".
 
 ## Rules it keeps
 
 1. **One new request ID per prompt, saved before the send.**
-   - It is written to its own journal in `DSA_SHIM_STATE_DIR`: one file per request, atomic, mode 0600.
-   - The journal holds the text's sha256, never the text.
+   - The ID is written to this agent's journal (`stateDir`): one file per request, written atomically,
+     mode 0600, in a folder that must be mode 0700.
+   - The journal holds the text's sha256, never the text or the result.
 2. **Each send happens once.**
    - If the send gets no answer, the agent reads the request instead of sending again.
-   - If the broker process died and has no such request, the prompt fails with `SEND_UNCERTAIN_NOT_FOUND`.
-   - If the broker process is alive but has no request yet, the prompt fails with `SEND_UNCERTAIN`, and
-     the journal keeps the request open.
-3. **A running turn is polled every `DSA_POLL_MS`.**
-   - Status changes are shown as thought chunks.
-   - `session/cancel`, or reaching `DSA_MAX_WAIT_MS`, stops the waiting only. The broker turn stays in
-     flight, because no broker tool cancels it.
+   - If the broker process that took the send is gone, or answered, and the broker has no such request,
+     the prompt fails with `SEND_UNCERTAIN_NOT_FOUND`.
+   - If the broker process is still busy with the send, the prompt fails with `SEND_UNCERTAIN`, and the
+     journal keeps the request open.
+3. **A running turn is polled every `pollMs`.**
+   - Status changes appear as thought chunks.
+   - `session/cancel`, reaching `maxWaitMs`, or Paseo closing the connection stops the waiting only. The
+     broker turn stays queued for the session, because no broker tool withdraws it.
+   - A cancel that arrives before the send stops the send.
 4. **A completed turn is shown only after it verifies.** The agent checks:
+   - the receipt names this request and this target;
+   - the result is exactly `{marker, result}`, with a string result;
    - the marker is `DSA_TASK_<request_id>`;
-   - the result is exactly `{marker, result}`;
    - `sha256(canonical(result))` equals the broker's stored sha256.
 
-   It then shows a provenance line naming the target, the session, the request and the sha256.
-5. **An unresolved turn is reported, never resent.**
-6. **Earlier turns block new sends.** Before any send, each turn this agent left open for the target is
-   read again. One still running blocks the new prompt with `PREVIOUS_TURN_OPEN`.
-7. **No broker traffic in `initialize` or `session/new`.** Paseo's provider diagnostics call both.
-8. **The stderr log holds no turn content.** It holds fixed codes and request IDs, never turn text or
+   A provenance line comes first, naming the target, session, request and sha256, then the result. The
+   broker also checks the stored result against its sha256 on every read.
+5. **An unresolved turn is reported, never resent.** The broker keeps the target blocked until the owner
+   clears it. Later prompts get the broker's refusal (`BROKER_REFUSED`, `PREVIOUS_TURN_UNRESOLVED`).
+6. **Earlier turns come first.** Before any send, each turn this agent left open for the target is read
+   again:
+   - one still running blocks the new prompt with `PREVIOUS_TURN_OPEN`;
+   - one that finished has its result shown, and the new prompt is not sent. Send it again if you still
+     want it; this keeps the same work from going out twice;
+   - one the broker never received is recorded as `not_sent`.
+7. **One agent process per target at a time.** A kernel lock per target in the journal folder covers the
+   whole prompt. A second process (a second Paseo agent on the same provider) gets `TARGET_BUSY`, with
+   nothing sent.
+8. **No broker traffic in `initialize` or `session/new`.** Paseo's provider probes call both.
+9. **The stderr log holds no turn content.** It holds fixed codes and request IDs, never turn text or
    results.
 
-## Configuration (provider `env`)
+## Not supported: the Codex kind
 
-| Variable | Required | Meaning |
+Paseo stops an agent by signalling its whole process tree, and that tree includes the broker child. A Codex
+turn runs inside the broker process. If Paseo stopped the agent mid-turn, the turn would end up unresolved
+and the target blocked. This version therefore accepts only `kind: "claude"`. A Claude turn is safe to
+interrupt, because its send is one short locked write.
+
+## Configuration
+
+Configuration comes only from a JSON file named by `--config <absolute path>` in the provider's `command`.
+The file must be a regular file owned by the user and writable by no one else. Environment variables are
+ignored, because a Paseo client can add variables to the agents it creates.
+
+| Key | Required | Meaning |
 |---|---|---|
-| `DSA_BROKER_SERVER` | yes | Absolute path of the broker's `server.mjs` |
-| `DSA_BROKER_TARGET` | yes | The broker's allowlisted target label |
-| `DSA_SHIM_STATE_DIR` | yes | Absolute path of this agent's journal folder |
-| `DSA_BROKER_KIND` | no | `claude` (default) or `codex` |
-| `DSA_NODE` | no | Node binary for the broker child (default: this process's) |
-| `DSA_POLL_MS` | no | Poll interval, default 5000, minimum 100 |
-| `DSA_MAX_WAIT_MS` | no | Longest wait for one prompt, default 3600000 |
-| `DSA_SEND_TIMEOUT_MS` / `DSA_READ_TIMEOUT_MS` | no | Per-call limits, default 120000 / 30000 |
-| `DSA_REQUIRED_CWD` | no | When set, `session/new` refuses any other working folder |
+| `brokerServer` | yes | Absolute path of the broker's `server.mjs` |
+| `target` | yes | The broker's allowlisted target label |
+| `stateDir` | yes | Absolute path of this agent's journal folder, mode 0700 |
+| `kind` | no | `claude`, the only kind supported |
+| `node` | no | Node binary for the broker child (default: this process's) |
+| `pollMs` | no | Poll interval, default 5000, minimum 100 |
+| `maxWaitMs` | no | Longest wait for one prompt, default 3600000 |
+| `sendTimeoutMs` / `readTimeoutMs` | no | Per-call limits, default 120000 / 30000 |
+| `brokerState` | no | `DUET_CLAUDE_ROOT`, `DUET_STATE_DIR`, `DUET_CODEX_ROOT` overrides for the broker child |
 
-Example `config.json` entry (`$PASEO_HOME/config.json`):
+Example provider entry in `$PASEO_HOME/config.json`:
 
 ```json
 {
@@ -76,21 +122,42 @@ Example `config.json` entry (`$PASEO_HOME/config.json`):
       "dsa-claude": {
         "extends": "acp",
         "label": "Durable broker: Claude",
-        "command": ["/path/to/node", "/path/to/paseo/contrib/dsa-broker-acp/shim.mjs"],
-        "env": {
-          "DSA_BROKER_SERVER": "/path/to/duet-responses-bridge/server.mjs",
-          "DSA_BROKER_TARGET": "claude-example",
-          "DSA_SHIM_STATE_DIR": "/path/to/shim-state"
-        },
+        "command": ["/path/to/node", "/path/to/paseo/contrib/dsa-broker-acp/shim.mjs", "--config", "/path/to/shim-config.json"],
         "options": {
           "supportsMcpServers": false,
           "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }
         }
       }
-    }
+    },
+    "metadataGeneration": { "providers": [{ "provider": "claude" }] }
   }
 }
 ```
+
+## Who can drive it
+
+Any client of the Paseo daemon can create an agent on this provider, and every agent turn becomes a broker
+turn. Paseo clients can also open terminals, so the daemon already trusts them as fully as the local user.
+- **Keep the daemon private.** Listen on a Unix socket in a mode 0700 folder, or set a daemon password.
+- **Stop hidden turns.** With every built-in provider disabled, Paseo falls back to the focused agent's
+  provider for its own text generation (workspace names, commit and pull request text). Each of those would
+  become a broker turn. Pin `agents.metadataGeneration.providers` to a provider that is disabled, as in the
+  example, so that nothing resolves.
+- **The open slot is shared.** A Claude Code session has one broker target, shared by Paseo and Duet. A
+  Paseo turn left queued holds the session's single open turn until the session takes it. Duet's
+  queued-turn alerts will also list it.
+
+## Sessions
+
+The agent keeps no conversation history (`loadSession` is false), so Paseo cannot resume a session after
+its idle-runtime cleanup closes the agent. Start a new agent instead. Each prompt is a separate broker turn.
+
+## Recovery
+
+If the broker keeps refusing a read for a request in the journal, every prompt fails with `BROKER_REFUSED`
+for that request:
+- read the request with the broker's `claude_read_result`;
+- then set its journal file's `status` by hand: `not_sent`, `unresolved` or `completed`.
 
 ## Tests
 
@@ -98,17 +165,28 @@ Example `config.json` entry (`$PASEO_HOME/config.json`):
 node --test contrib/dsa-broker-acp/test/
 ```
 
-The tests run the agent over real stdio against `test/fake-broker.mjs`, which keeps the broker's contract.
-They cover:
-- completion;
-- the journal-before-send rule;
-- uncertain sends;
+`test/shim.test.mjs` runs the agent over real stdio against `test/fake-broker.mjs`. The fake keeps the real
+broker's contract: one call at a time, receipts against refusals, one open turn per target, and replay or
+conflict on a reused ID. Every send in every test must find its intent record already written. The tests
+cover:
+- completion and the fixed header;
+- configuration from a private file only;
+- refused framing, non-text and oversized prompts;
+- a broker that exits before or after saving;
+- a slow send;
 - refusals;
 - unresolved turns;
-- verification failures;
-- cancel;
+- stored-result and receipt verification failures;
+- cancel, before and after the send;
+- late results;
+- the per-target lock;
 - the wait limit;
-- concurrent prompts;
-- the working-folder pin;
-- the codex tools;
-- that neither the journal nor stderr holds turn text.
+- Paseo closing the connection;
+- alerts;
+- that neither the journal, stderr nor the broker's environment carries turn text or the agent's environment.
+
+`test/contract.test.mjs` runs the same agent against the real broker on throwaway state. It covers a
+completed turn, a declined turn and the blocked target that follows. It is skipped unless two variables
+are set:
+- `DSA_CONTRACT_BROKER`: the broker's `server.mjs`;
+- `DSA_CONTRACT_ROOT`: a folder inside the broker's allowed state area.

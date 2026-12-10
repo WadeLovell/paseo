@@ -3,12 +3,13 @@
 // client and needs no OAuth. It works on the same durable state and kernel locks as the live HTTP instance.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import os from "node:os";
 import path from "node:path";
 
-// Only these environment variables reach the broker child. Paseo's own environment (which may hold
-// provider keys) is never passed through.
-const PASSED_ENV = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"];
-const BROKER_STATE_ENV = ["DUET_CLAUDE_ROOT", "DUET_CODEX_ROOT", "DUET_STATE_DIR"];
+// The broker child gets a fixed environment. Nothing from the environment Paseo gives this agent reaches
+// it (that environment may hold provider keys, and a Paseo client can add variables to it): HOME comes from
+// the user database, PATH is fixed, and the broker's state roots come only from the config file.
+const BROKER_STATE_ENV = new Set(["DUET_CLAUDE_ROOT", "DUET_CODEX_ROOT", "DUET_STATE_DIR"]);
 
 export class BrokerTransportError extends Error {
   // code: BROKER_EXITED (the child is gone; nothing more will arrive), BROKER_TIMEOUT (no reply in time;
@@ -19,10 +20,14 @@ export class BrokerTransportError extends Error {
   }
 }
 
-export function brokerEnv(source) {
-  const env = {};
-  for (const name of [...PASSED_ENV, ...BROKER_STATE_ENV]) {
-    if (typeof source[name] === "string" && source[name] !== "") env[name] = source[name];
+export function brokerEnv(brokerState = {}, node = process.execPath) {
+  const env = {
+    HOME: os.userInfo().homedir,
+    PATH: [path.dirname(node), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
+    LANG: "en_US.UTF-8",
+  };
+  for (const [name, value] of Object.entries(brokerState)) {
+    if (BROKER_STATE_ENV.has(name) && typeof value === "string" && path.isAbsolute(value)) env[name] = value;
   }
   return env;
 }
@@ -68,7 +73,7 @@ export class BrokerClient {
     lines.on("line", (line) => this.onLine(line));
     await this.request(
       "initialize",
-      { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "dsa-broker-acp", version: "0.1.0" } },
+      { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "dsa-broker-acp", version: "0.2.0" } },
       this.initTimeoutMs,
     );
     this.send({ jsonrpc: "2.0", method: "notifications/initialized" });
@@ -138,8 +143,10 @@ export class BrokerClient {
     return data;
   }
 
-  // Ends the broker's stdin so its stdio loop finishes on its own. It is never killed: a broker that is
-  // still running a Codex turn would otherwise record that turn as unresolved.
+  // Ends the broker's stdin so its stdio loop finishes the call in hand and exits. The shim never kills it.
+  // Paseo may: it stops an agent by signalling the agent's whole process tree, which includes this child.
+  // For a Claude turn that is harmless, since a send is one short locked write. It is why this version
+  // refuses the Codex kind, whose turn runs inside the broker process (see README.md).
   close() {
     if (!this.child) return;
     try {

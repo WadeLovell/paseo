@@ -23,11 +23,12 @@ export class RpcError extends Error {
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 
 export class JsonRpcPeer {
-  constructor({ input, output, onRequest, onNotification, log = () => {} }) {
+  constructor({ input, output, onRequest, onNotification, onInputEnd = () => {}, log = () => {} }) {
     this.input = input;
     this.output = output;
     this.onRequest = onRequest;
     this.onNotification = onNotification;
+    this.onInputEnd = onInputEnd;
     this.log = log;
     this.closed = false;
   }
@@ -41,7 +42,8 @@ export class JsonRpcPeer {
     this.write({ jsonrpc: "2.0", method, params });
   }
 
-  // Resolves when the input ends.
+  // Resolves when the input ends and every request already read has been answered. When the input ends,
+  // onInputEnd runs first, so a prompt still waiting on the broker can stop waiting at once.
   async run() {
     const lines = createInterface({ input: this.input, crlfDelay: Infinity });
     const pending = new Set();
@@ -52,6 +54,9 @@ export class JsonRpcPeer {
       task.finally(() => pending.delete(task));
     }
     this.closed = true;
+    try {
+      this.onInputEnd();
+    } catch {}
     await Promise.allSettled([...pending]);
   }
 
@@ -90,8 +95,15 @@ export class JsonRpcPeer {
         if (error.data !== undefined) body.data = error.data;
         this.write({ jsonrpc: "2.0", id: message.id, error: body });
       } else {
-        this.log({ event: "request_failed", method: message.method, code: errorCode(error) });
-        this.write({ jsonrpc: "2.0", id: message.id, error: { code: RPC.INTERNAL, message: "Internal error" } });
+        // A local failure with a known code (the journal folder, the target lock) is reported by its code;
+        // anything else is an internal error. No message text from the failure is passed on.
+        const code = errorCode(error);
+        this.log({ event: "request_failed", method: message.method, code });
+        const body =
+          code === "INTERNAL"
+            ? { code: RPC.INTERNAL, message: "Internal error" }
+            : { code: RPC.APP, message: "Local failure: " + code, data: { code } };
+        this.write({ jsonrpc: "2.0", id: message.id, error: body });
       }
     }
   }
