@@ -36,9 +36,10 @@ prompt cannot fake where it ends. Prompts that imitate the broker's framing, thi
 approval are refused. That covers the Duet header, the approval sentences, the turn-text markers,
 `DSA_TASK_`, the inbox commands and the Paseo markers, and refuses prompts that mention "standing
 approval", "pre-approved" or "allowlisted", even innocently. Matching runs on a folded copy of the
-prompt, so common look-alike punctuation, compatibility forms, zero-width characters and odd spacing
-cannot hide a marker. Letters from other alphabets and rephrasings can, so the header and the nonce lines
-are the real protection; the markers only catch the obvious forgeries.
+prompt, so common look-alike punctuation, compatibility forms, blank fillers, and zero-width characters
+inside a word do not hide a marker. Some disguises still do: a zero-width character in place of a space,
+accented letters, letters from other alphabets, other decoration around an end line, and rephrasings. So
+the header and the nonce lines are the real protection; the markers only catch the obvious forgeries.
 
 The owner decides what authority Paseo turns carry. A lasting fix belongs in the broker: it should record
 which channel a turn came in on (stdio or OAuth) and show that to the session.
