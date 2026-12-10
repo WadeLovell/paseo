@@ -58,8 +58,9 @@ which channel a turn came in on (stdio or OAuth) and show that to the session.
    - If the send gets no answer, the agent reads the request instead of sending again.
    - If the broker process that took the send is gone, or answered, and the broker has no such request,
      the prompt fails with `SEND_UNCERTAIN_NOT_FOUND`.
-   - If the broker process is still busy with the send, the prompt fails with `SEND_UNCERTAIN`, and the
-     journal keeps the request open.
+   - If the send timed out and the broker has no such request yet, the prompt fails with `SEND_UNCERTAIN`.
+     The journal keeps the request open until the next prompt reads it again. This is conservative: the
+     broker handles one call at a time, so its later answer is final.
 3. **A running turn is polled every `pollMs`.**
    - Status changes appear as thought chunks.
    - `session/cancel`, reaching `maxWaitMs`, or Paseo closing the connection stops the waiting only. The
@@ -78,8 +79,8 @@ which channel a turn came in on (stdio or OAuth) and show that to the session.
 6. **Earlier turns come first.** Before any send, each turn this agent left open for the target is read
    again:
    - one still running blocks the new prompt with `PREVIOUS_TURN_OPEN`;
-   - one that finished has its result shown, and the new prompt is not sent. Send it again if you still
-     want it; this keeps the same work from going out twice;
+   - one that finished has its result shown. The new prompt then fails with `LATE_RESULT_SHOWN`, unsent,
+     so a script cannot take the earlier answer for the new prompt's. Send it again if you still want it;
    - one the broker never received is recorded as `not_sent`.
 7. **One agent process per target at a time.** A kernel lock per target in the journal folder covers the
    whole prompt. A second process (a second Paseo agent on the same provider) gets `TARGET_BUSY`, with
@@ -87,6 +88,14 @@ which channel a turn came in on (stdio or OAuth) and show that to the session.
 8. **No broker traffic in `initialize` or `session/new`.** Paseo's provider probes call both.
 9. **The stderr log holds no turn content.** It holds fixed codes and request IDs, never turn text or
    results.
+
+## Known limit
+
+If a send gets no answer within `sendTimeoutMs`, the target lock is released when the prompt ends, while
+that broker child may still hold the send. Another agent process could then read the request as missing
+and record it as `not_sent`. If the old send then lands, its result is not shown. The broker's
+one-open-turn rule still stops a second turn from running. This needs a send stalled past the timeout,
+which defaults to 120 seconds.
 
 ## Not supported: the Codex kind
 

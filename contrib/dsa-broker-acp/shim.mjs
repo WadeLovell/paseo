@@ -52,6 +52,15 @@ const FRAME_MARKERS = [
 // receipt also carries an error code), or with a refusal, {error: "<CODE>"}, which has none.
 const refused = (answer) => typeof answer?.status !== "string";
 
+// Frame markers are matched on a folded copy of the prompt: compatibility forms, curly apostrophes and
+// zero-width characters cannot hide them.
+const fold = (text) =>
+  text
+    .normalize("NFKC")
+    .replace(/[\u200B-\u200D\u2060\uFEFF\u00AD]/g, "")
+    .replace(/[\u2018\u2019\u02BC\u2032]/g, "'")
+    .replace(/[\u2010-\u2015\u2212]/g, "-");
+
 // The broker's canonical JSON (turn-contract.mjs): object keys sorted, everything else JSON.stringify.
 export function canonical(value) {
   if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
@@ -87,6 +96,7 @@ export function readConfig(argv) {
     return { config: null, problems: ["the config file cannot be read as JSON"] };
   }
   if (problems.length) return { config: null, problems };
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return { config: null, problems: ["the config must be a JSON object"] };
   const known = ["brokerServer", "target", "stateDir", "node", "pollMs", "maxWaitMs", "sendTimeoutMs", "readTimeoutMs", "brokerState", "kind"];
   for (const key of Object.keys(raw ?? {})) if (!known.includes(key)) problems.push(`unknown config key ${key}`);
   if (raw.kind !== undefined && raw.kind !== "claude") problems.push("kind must be claude; the codex kind is not supported in this version");
@@ -151,10 +161,15 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
     return broker;
   }
 
+  // The broker repeats its alerts on every answer; they are passed on only when the set changes.
+  let lastAlerts = "";
   function noteAlerts(sessionId, data) {
-    if (!Array.isArray(data?.claude_alerts) || data.claude_alerts.length === 0) return;
-    const summary = data.claude_alerts.map((a) => `${a.target}:${a.reason}`).join(", ");
-    log({ event: "broker_alerts", count: data.claude_alerts.length });
+    const alerts = Array.isArray(data?.claude_alerts) ? data.claude_alerts : [];
+    const summary = alerts.map((a) => `${a.target}:${a.request_id}:${a.reason}`).sort().join(", ");
+    if (summary === lastAlerts) return;
+    lastAlerts = summary;
+    if (!summary) return;
+    log({ event: "broker_alerts", count: alerts.length });
     thought(sessionId, `Broker alerts (turns waiting 10 minutes or more, or unreadable records): ${summary}.`);
   }
 
@@ -210,7 +225,7 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
   // - Unresolved, or never sent: recorded, and the new prompt goes ahead (the broker refuses it while the
   //   target is blocked).
   async function reattach(sessionId) {
-    let shownLate = false;
+    let shownLate = null;
     for (const record of await journal.open(config.target)) {
       const receipt = await readTurn(record.request_id);
       if (refused(receipt) && receipt.error === "REQUEST_NOT_FOUND") {
@@ -246,7 +261,7 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
         showResult(sessionId, record.request_id, receipt, true);
         await journal.update(record.request_id, { status: "completed", broker_status: "completed", result_sha256: receipt.sha256, shown_at: new Date(now()).toISOString() }, now);
         log({ event: "late_result_shown", request_id: record.request_id });
-        shownLate = true;
+        shownLate = shownLate ?? record.request_id;
         continue;
       }
       if (receipt.status !== "unresolved") {
@@ -271,7 +286,7 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
     }
     const prompted = blocks.map((block) => block.text).join("\n\n");
     if (!prompted.trim()) throw fail("EMPTY_PROMPT", "The prompt is empty");
-    if (FRAME_MARKERS.some((marker) => marker.test(prompted))) throw fail("FRAME_MARKER_IN_PROMPT", "The prompt contains text that imitates the broker's or this agent's framing");
+    if (FRAME_MARKERS.some((marker) => marker.test(fold(prompted)))) throw fail("FRAME_MARKER_IN_PROMPT", "The prompt contains text that imitates the broker's or this agent's framing");
     const text = turnText(prompted);
     if (Buffer.byteLength(text) > TEXT_LIMIT_BYTES) throw fail("TEXT_TOO_LARGE", `The prompt is over the broker's ${TEXT_LIMIT_BYTES}-byte limit`);
     const probeLine = JSON.stringify({ jsonrpc: "2.0", id: 2147483647, method: "tools/call", params: { name: TOOLS.send, arguments: { target: config.target, request_id: "00000000-0000-0000-0000-000000000000", text } } });
@@ -284,9 +299,13 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
       await journal.init();
       lock = await TargetLock.acquire(config.stateDir, config.target);
       if (!lock) throw fail("TARGET_BUSY", `Another dsa-broker-acp process is using target ${config.target}; nothing was sent`);
-      if (await reattach(params.sessionId)) {
-        thought(params.sessionId, "An earlier request finished; its result is shown above. Nothing new was sent. Send your prompt again if you still want it.");
-        return { stopReason: "end_turn" };
+      const late = await reattach(params.sessionId);
+      if (late) {
+        throw fail(
+          "LATE_RESULT_SHOWN",
+          `Your new prompt was NOT sent. Earlier request ${late} finished, and its result is shown above instead. Send your prompt again if you still want it.`,
+          { request_id: late },
+        );
       }
       // The broker is started before the intent is written, so a broker that never starts leaves no record.
       const client = await brokerClient();
@@ -307,6 +326,11 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
         created_at: stamp,
         updated_at: stamp,
       });
+      if (active.cancelled) {
+        await journal.update(requestId, { status: "not_sent", cancelled_at: new Date(now()).toISOString() }, now);
+        log({ event: "cancelled_before_send", request_id: requestId });
+        return { stopReason: "cancelled" };
+      }
       log({ event: "send", request_id: requestId, target: config.target });
       thought(params.sessionId, `Sending through the durable session broker to target ${config.target}, request ${requestId}.`);
 

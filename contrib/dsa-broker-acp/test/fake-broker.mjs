@@ -64,7 +64,8 @@ function receipt(t, s) {
           : s.corrupt === "extraKey"
             ? { ...t.result, extra: "x" }
             : { marker: t.result.marker, result: 42 };
-      Object.assign(r, { result, sha256: sha(canonical(result)) });
+      // The sha256 covers what the shim hashes ({marker, result}), so each corruption fails only its own check.
+      Object.assign(r, { result, sha256: sha(canonical({ marker: result.marker, result: result.result })) });
     }
   }
   return r;
