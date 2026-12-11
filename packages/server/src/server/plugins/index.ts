@@ -111,6 +111,8 @@ export class PluginService {
   private readonly runtime: PluginRuntimePort;
   private readonly managedSources: ManagedPluginSources | null;
   private readonly builtinPluginIds: ReadonlySet<string>;
+  /** Built-ins actually started; only these get built-in trust such as a provider's launch. */
+  private readonly startedBuiltinPluginIds = new Set<string>();
   private readonly builtinPlugins: BuiltinPluginLoader;
   private readonly logger: pino.Logger;
   private readonly errors = new Map<string, string>();
@@ -349,6 +351,7 @@ export class PluginService {
     await this.builtinPlugins.load(async (plugin) => {
       try {
         await this.runtime.startBuiltinPlugin?.(plugin);
+        this.startedBuiltinPluginIds.add(plugin.id);
         await this.publishProviderRegistrations(plugin.id, plugin.directory);
         this.publishUsageSources(plugin.id);
         this.publishTunnelProviders(plugin.id);
@@ -862,6 +865,10 @@ export class PluginService {
     sourcePath: string,
     publishTurn?: Promise<unknown>,
   ): Promise<void> {
+    // A configured entry can carry a reserved ID (hand edit, config RPC, older config).
+    // Install paths refuse it; this covers every start, including built-ins that
+    // daemon.builtinPlugins.allow keeps from loading, whose IDs nothing else holds.
+    this.assertPluginIdNotReserved(pluginId);
     await this.runtime.startPlugin(pluginId, sourcePath, () => this.canPublish(pluginId));
     await publishTurn;
     try {
@@ -996,7 +1003,7 @@ export class PluginService {
         // configured host launch (which may carry provider secrets such as broker tokens).
         const ownsProviderLaunch =
           source.provider !== undefined &&
-          (pluginRegistersProvider || this.builtinPluginIds.has(pluginId));
+          (pluginRegistersProvider || this.startedBuiltinPluginIds.has(pluginId));
         this.usageSources.register({
           id: source.id,
           label: source.label,

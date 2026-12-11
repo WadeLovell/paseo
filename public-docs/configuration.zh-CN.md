@@ -72,9 +72,19 @@ paseo daemon restart
 
 当你删除 `daemon.relay.enabled` 时，新的主目录会保持中继关闭。如果 daemon 启动时其配置就已经省略了这个字段，它会为了兼容而保持旧版的中继开启行为。编辑较旧的配置时，请显式设置 `daemon.relay.enabled`。
 
-空闲运行时清理、主监听地址、身份验证、中继端点和 TLS、worktree 分配、内置的 Web UI、日志、语音合成与识别、语音、凭据以及本地模型设置都需要重启。重新加载会先应用同一文件中的其他有效编辑，再报告这些路径。
+空闲运行时清理、内置插件允许列表、主监听地址、身份验证、中继端点和 TLS、worktree 分配、内置的 Web UI、日志、语音合成与识别、语音、凭据以及本地模型设置都需要重启。重新加载会先应用同一文件中的其他有效编辑，再报告这些路径。
 
 部署环境变量和旧版进程管理器参数仍然具有最终决定权。当某个启动覆盖项阻止了文件中已更改的设置生效时，重新加载会在 `overrideControlledPaths` 下报告它。这包括启动设置，例如监听地址、密码、中继端点和 TLS、Web UI 设置、日志、语音合成与识别以及语音配置。主机名和 CORS 来源等列表设置仍然在各个来源之间追加，因此 `config.json` 中的值继续生效。要让文件中的值具有决定权，请停止该部署并在不带覆盖项的情况下重新启动。
+
+## 内置插件 {#built-in-plugins}
+
+Paseo 自带一些内置插件（用量读取器、隧道 provider、部分 Agent Provider），无论 `pluginsEnabled` 如何设置，每次 daemon 启动时都会加载。若只想加载其中一部分，请列出它们的 ID：
+
+```json
+{ "daemon": { "builtinPlugins": { "allow": ["worktree-include"] } } }
+```
+
+`[]` 表示一个都不加载。不设置时全部加载。该列表在启动时读取，修改后请重启 daemon。被跳过的内置插件仍保留其 ID：其他插件都不能以该 ID 运行。不支持此设置的 daemon 版本在配置中含有它时会拒绝启动，而不是忽略它。为了让这样的版本启动而删除该设置，会使所有内置插件重新加载。请在切换前用当前版本运行 `paseo daemon config unset daemon.builtinPlugins`，或手动从 `config.json` 删除该键；旧版本的 CLI 不认识这个路径。
 
 ## 监听地址 {#listen-addresses}
 

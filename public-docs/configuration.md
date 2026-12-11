@@ -74,9 +74,25 @@ Runtime-safe settings include relay enablement, MCP settings, browser tools, hos
 
 New homes keep relay disabled when you remove `daemon.relay.enabled`. A daemon whose config already omitted this field when it started keeps the legacy relay-enabled behavior for compatibility. Set `daemon.relay.enabled` explicitly when editing an older config.
 
-Idle runtime cleanup, the main listen address, authentication, relay endpoints and TLS, worktree allocation, the bundled web UI, logging, speech, voice, credentials, and local model settings require a restart. Reload applies other valid edits in the same file before reporting those paths.
+Idle runtime cleanup, the built-in plugin allowlist, the main listen address, authentication, relay endpoints and TLS, worktree allocation, the bundled web UI, logging, speech, voice, credentials, and local model settings require a restart. Reload applies other valid edits in the same file before reporting those paths.
 
 Deployment environment variables and legacy supervisor flags remain authoritative. Reload reports a changed file setting under `overrideControlledPaths` when a launch override prevents it from taking effect. This includes startup settings such as listen addresses, passwords, relay endpoints and TLS, web UI settings, logging, speech, and voice configuration. List settings such as hostnames and CORS origins still append across sources, so values from `config.json` continue to apply. Stop and relaunch the deployment without the override to make the file value authoritative.
+
+## Built-in plugins
+
+Paseo ships built-in plugins (usage readers, tunnel providers, some agent providers) that load at
+every daemon start, whatever `pluginsEnabled` says. To load only some of them, list their IDs:
+
+```json
+{ "daemon": { "builtinPlugins": { "allow": ["worktree-include"] } } }
+```
+
+`[]` loads none. Without the setting, all of them load. The list is read at start, so restart the
+daemon after changing it. Skipped built-ins keep their IDs reserved: no other plugin can run under
+one. A daemon version without this setting refuses to start with it in the config, rather than
+ignoring it. Removing the setting so that such a version can start loads every built-in again. Remove
+it before switching, with this version: run `paseo daemon config unset daemon.builtinPlugins`, or
+delete the key from `config.json` by hand. The older version's CLI does not know the path.
 
 ## Listen addresses
 

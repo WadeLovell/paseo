@@ -398,6 +398,8 @@ export interface PaseoDaemonConfig {
   pluginsEnabled?: boolean;
   plugins?: Record<string, PluginSource>;
   pluginRegistries?: PluginRegistries;
+  /** Built-in plugin IDs allowed to load at start (`daemon.builtinPlugins.allow`); unset loads all. */
+  builtinPluginsAllow?: readonly string[];
   pluginRegistryUrl?: string;
   staticDir: string;
   mcpDebug: boolean;
@@ -483,8 +485,31 @@ export interface PaseoDaemonDependencies {
   };
 }
 
-function resolveBuiltinPluginLoader(dependencies: PaseoDaemonDependencies): BuiltinPluginLoader {
-  return dependencies.builtinPlugins ?? new BuiltinPluginLoader();
+interface ResolveBuiltinPluginLoaderInput {
+  dependencies: PaseoDaemonDependencies;
+  allow: readonly string[] | undefined;
+  logger: Logger;
+}
+
+function resolveBuiltinPluginLoader({
+  dependencies,
+  allow,
+  logger,
+}: ResolveBuiltinPluginLoaderInput): BuiltinPluginLoader {
+  const loader = (dependencies.builtinPlugins ?? new BuiltinPluginLoader()).withAllow(allow);
+  if (loader.skipped.length > 0) {
+    logger.info(
+      { skipped: loader.skipped },
+      "Built-in plugins not loaded: not in daemon.builtinPlugins.allow",
+    );
+  }
+  if (loader.unknown.length > 0) {
+    logger.warn(
+      { unknown: loader.unknown },
+      "daemon.builtinPlugins.allow names no such built-in plugin; those names allow nothing",
+    );
+  }
+  return loader;
 }
 
 function createBootstrapManagedProcessRegistry(
@@ -732,7 +757,11 @@ async function assemblePaseoDaemon({
       registries: config.pluginRegistries,
       defaultUrl: config.pluginRegistryUrl,
     }),
-    builtinPlugins: resolveBuiltinPluginLoader(dependencies),
+    builtinPlugins: resolveBuiltinPluginLoader({
+      dependencies,
+      allow: config.builtinPluginsAllow,
+      logger,
+    }),
     settingsDirectory: path.join(config.paseoHome, "plugin-settings"),
     onRequiredPluginFailure: ({ pluginId, reason }) => {
       const message = `Required plugin "${pluginId}" stopped unexpectedly (${reason}). Stopping daemon to fail closed. Fix the plugin, or clear the required flag with "paseo plugin unrequire ${pluginId} --offline" or in config.json.`;

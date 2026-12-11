@@ -136,7 +136,13 @@ account credentials.
 Built-ins run in process and remain active independently of `pluginsEnabled`. They are
 absent from the installed plugin list and source configuration; their client bundles
 appear in the plugin catalog. Editing one in development requires a daemon restart.
-Directory, Git, and npm installs cannot use a built-in ID.
+Directory, Git, and npm installs cannot use a built-in ID, and a configured plugin entry under
+a built-in ID fails to start.
+
+`daemon.builtinPlugins.allow` limits which built-ins load. Unset, every listed built-in loads.
+Set, only the IDs it names load; `[]` loads none. Skipped built-ins keep their IDs reserved and
+gain no built-in trust, such as a provider's configured launch. The list is read at daemon
+start, so a change needs a restart. Names that match no built-in log a warning and allow nothing.
 
 A provider registration with `requiresConfiguration: true` participates only while its ID exists
 under `agents.providers`. Hoplite, fx, goose, and Hermes use this for catalog opt-in. Add writes `{ "enabled": true }`

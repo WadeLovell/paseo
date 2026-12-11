@@ -105,6 +105,20 @@
             }
           }
         },
+        "builtinPlugins": {
+          "type": "object",
+          "properties": {
+            "allow": {
+              "description": "Built-in plugin IDs allowed to load at daemon start. When set, built-ins not listed do not load; their IDs stay reserved. Unset loads every built-in. Takes effect on restart.",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "additionalProperties": false
+        },
         "browserTools": {
           "type": "object",
           "properties": {

@@ -1721,6 +1721,19 @@ describe("DaemonConfigStore reload", () => {
     expect(store.get().idleRuntimeCleanup).toBe(false);
   });
 
+  test("reports a built-in plugin allowlist edit as restart-required, never applied", async () => {
+    const { paseoHome, store, persisted } = createReloadableStore();
+    writeConfig(paseoHome, {
+      ...persisted,
+      daemon: { ...persisted.daemon, builtinPlugins: { allow: [] } },
+    });
+    expect(await store.reload()).toEqual({
+      appliedPaths: [],
+      restartRequiredPaths: ["daemon.builtinPlugins.allow"],
+      overrideControlledPaths: [],
+    });
+  });
+
   test("applies the global plugin switch in both directions", async () => {
     const { paseoHome, store, persisted } = createReloadableStore({
       initialPersisted: { version: 1, pluginsEnabled: false },

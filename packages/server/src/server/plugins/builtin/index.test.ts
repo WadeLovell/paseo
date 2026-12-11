@@ -178,3 +178,104 @@ test("directory, Git, and npm installs reject a reserved ID", async () => {
     await daemon.close();
   }
 }, 60_000);
+
+test("an allow list starts only the listed built-ins it names and keeps every ID reserved", async () => {
+  const started = async (loader: BuiltinPluginLoader) => {
+    const ids: string[] = [];
+    await loader.load(async ({ id }) => {
+      ids.push(id);
+    });
+    return ids;
+  };
+  const all = new BuiltinPluginLoader("/unused", ["first", "second", "third"]);
+
+  expect(await started(all)).toEqual(["first", "second", "third"]);
+  expect(all.withAllow(undefined)).toBe(all);
+  expect(all.skipped).toEqual([]);
+  expect(all.unknown).toEqual([]);
+
+  const none = all.withAllow([]);
+  expect(await started(none)).toEqual([]);
+  expect([...none.ids]).toEqual(["first", "second", "third"]);
+  expect(none.skipped).toEqual(["first", "second", "third"]);
+
+  const one = all.withAllow(["second", "missing"]);
+  expect(await started(one)).toEqual(["second"]);
+  expect([...one.ids]).toEqual(["first", "second", "third"]);
+  expect(one.skipped).toEqual(["first", "third"]);
+  expect(one.unknown).toEqual(["missing"]);
+  // A second allow list only narrows the first.
+  expect(await started(one.withAllow(["first", "second"]))).toEqual(["second"]);
+  expect(await started(none.withAllow(["first"]))).toEqual([]);
+});
+
+test("the daemon's allow list keeps unlisted built-ins out while their IDs stay reserved", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "paseo-builtin-allow-"));
+  roots.push(root);
+  await fixture(root, "listed", true);
+  await fixture(root, "skipped", true);
+  const directory = await fixture(path.join(root, "install"), "skipped");
+
+  const allowOne = await createTestPaseoDaemon({
+    daemonVersion: "0.9.2",
+    pluginsEnabled: false,
+    builtinPlugins: new BuiltinPluginLoader(root, ["listed", "skipped"]),
+    builtinPluginsAllow: ["listed"],
+  });
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${allowOne.port}/ws`,
+    appVersion: "0.9.2",
+  });
+  try {
+    await client.connect();
+    expect((await client.getPluginCatalog()).map(({ id }) => id)).toEqual(["listed"]);
+    await expect(client.installDirectoryPlugin(directory)).rejects.toThrow(
+      /reserved for a built-in/,
+    );
+    expect(await client.listPlugins()).toEqual([]);
+  } finally {
+    await client.close();
+    await allowOne.close();
+  }
+
+  const allowNone = await createTestPaseoDaemon({
+    daemonVersion: "0.9.2",
+    pluginsEnabled: false,
+    builtinPlugins: new BuiltinPluginLoader(root, ["listed", "skipped"]),
+    builtinPluginsAllow: [],
+  });
+  const noneClient = new DaemonClient({
+    url: `ws://127.0.0.1:${allowNone.port}/ws`,
+    appVersion: "0.9.2",
+  });
+  try {
+    await noneClient.connect();
+    expect(await noneClient.getPluginCatalog()).toEqual([]);
+  } finally {
+    await noneClient.close();
+    await allowNone.close();
+  }
+
+  // A configured entry under a skipped built-in's ID must not start in its place.
+  const configured = await createTestPaseoDaemon({
+    daemonVersion: "0.9.2",
+    pluginsEnabled: true,
+    plugins: { skipped: { source: "directory", path: directory, enabled: true } },
+    builtinPlugins: new BuiltinPluginLoader(root, ["listed", "skipped"]),
+    builtinPluginsAllow: ["listed"],
+  });
+  const configuredClient = new DaemonClient({
+    url: `ws://127.0.0.1:${configured.port}/ws`,
+    appVersion: "0.9.2",
+  });
+  try {
+    await configuredClient.connect();
+    expect((await configuredClient.getPluginCatalog()).map(({ id }) => id)).toEqual(["listed"]);
+    const [entry] = await configuredClient.listPlugins();
+    expect(entry).toMatchObject({ id: "skipped", status: "failed" });
+    expect(entry?.error).toMatch(/reserved for a built-in/);
+  } finally {
+    await configuredClient.close();
+    await configured.close();
+  }
+}, 90_000);

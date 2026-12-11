@@ -95,6 +95,24 @@ describe("server config", () => {
     expect(config.providerCatalogRefreshTimeoutMs).toBe(180_000);
   });
 
+  test("loads the built-in plugin allowlist as a startup setting", async () => {
+    const paseoHome = await mkdtemp(path.join(os.tmpdir(), "paseo-config-builtin-allow-"));
+    roots.push(paseoHome);
+    expect(loadConfig(paseoHome, { env: {} }).builtinPluginsAllow).toBeUndefined();
+
+    await writeFile(
+      path.join(paseoHome, "config.json"),
+      JSON.stringify({ daemon: { builtinPlugins: { allow: [] } } }),
+    );
+    expect(loadConfig(paseoHome, { env: {} }).builtinPluginsAllow).toEqual([]);
+
+    await writeFile(
+      path.join(paseoHome, "config.json"),
+      JSON.stringify({ daemon: { builtinPlugins: { allow: ["worktree-include"] } } }),
+    );
+    expect(loadConfig(paseoHome, { env: {} }).builtinPluginsAllow).toEqual(["worktree-include"]);
+  });
+
   test("resolves reload state from the supplied validated snapshot", async () => {
     const paseoHome = await mkdtemp(path.join(os.tmpdir(), "paseo-config-snapshot-"));
     roots.push(paseoHome);

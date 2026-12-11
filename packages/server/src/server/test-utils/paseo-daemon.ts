@@ -61,6 +61,7 @@ interface TestPaseoDaemonOptions {
   pluginsEnabled?: PaseoDaemonConfig["pluginsEnabled"];
   pluginRegistryUrl?: PaseoDaemonConfig["pluginRegistryUrl"];
   builtinPlugins?: BuiltinPluginLoader;
+  builtinPluginsAllow?: PaseoDaemonConfig["builtinPluginsAllow"];
   lazyTerminalWorker?: boolean;
   plugins?: PaseoDaemonConfig["plugins"];
   onLifecycleIntent?: PaseoDaemonConfig["onLifecycleIntent"];
@@ -243,6 +244,7 @@ async function prepareTestDaemonConfig(
     pluginsEnabled: options.pluginsEnabled,
     plugins: options.plugins,
     pluginRegistryUrl: options.pluginRegistryUrl,
+    builtinPluginsAllow: options.builtinPluginsAllow,
     onLifecycleIntent: options.onLifecycleIntent,
   };
   return { config, paseoHomeRoot, paseoHome, staticDir, createdDirs };

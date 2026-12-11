@@ -309,6 +309,17 @@ export const PersistedConfigSchema = z
           .strict()
           .optional(),
         usage: z.object({ enabled: z.boolean().optional() }).optional(),
+        builtinPlugins: z
+          .object({
+            allow: z
+              .array(z.string().min(1))
+              .optional()
+              .describe(
+                "Built-in plugin IDs allowed to load at daemon start. When set, built-ins not listed do not load; their IDs stay reserved. Unset loads every built-in. Takes effect on restart.",
+              ),
+          })
+          .strict()
+          .optional(),
         // COMPAT(legacyToolsConfig): added in v0.18.2, remove after 2027-06-01.
         browserTools: z
           .object({

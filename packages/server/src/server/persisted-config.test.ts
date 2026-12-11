@@ -48,6 +48,34 @@ describe("PersistedConfigSchema daemon auth config", () => {
   });
 });
 
+describe("PersistedConfigSchema daemon built-in plugin allowlist", () => {
+  test("accepts a list of built-in plugin IDs, including an empty list", () => {
+    expect(
+      PersistedConfigSchema.parse({ daemon: { builtinPlugins: { allow: ["worktree-include"] } } })
+        .daemon?.builtinPlugins?.allow,
+    ).toEqual(["worktree-include"]);
+    expect(
+      PersistedConfigSchema.parse({ daemon: { builtinPlugins: { allow: [] } } }).daemon
+        ?.builtinPlugins?.allow,
+    ).toEqual([]);
+    expect(PersistedConfigSchema.parse({ daemon: { builtinPlugins: {} } }).daemon).toEqual({
+      builtinPlugins: {},
+    });
+  });
+
+  test("rejects a value that is not a list, an empty ID, and other keys", () => {
+    for (const builtinPlugins of [
+      { allow: "worktree-include" },
+      { allow: [""] },
+      { allow: [1] },
+      { deny: ["claude-usage-source"] },
+      { allow: [], deny: [] },
+    ]) {
+      expect(PersistedConfigSchema.safeParse({ daemon: { builtinPlugins } }).success).toBe(false);
+    }
+  });
+});
+
 describe("PersistedConfigSchema daemon append system prompt config", () => {
   test("accepts optional append system prompt", () => {
     const parsed = PersistedConfigSchema.parse({
