@@ -20,6 +20,24 @@ By default, Paseo uses `~/.paseo` as its home directory. The configuration file 
 
 You can change the home directory by setting `PASEO_HOME` or selecting `--home` on a CLI command.
 
+The first start in a new home writes a default `config.json`. Once a daemon has run there, the home holds `paseo.db`, and Paseo no longer writes a default if `config.json` goes missing or becomes a broken link: the defaults would turn back on what the file had turned off. Until the file is back, the daemon refuses to start and logs why to `daemon.log` in the home. A running daemon keeps its current settings, but reloads, config edits, password changes, Tailscale switches and workspace service starts fail. A restart or crash leaves it stopped, and its terminals close. CLI commands that edit the config refuse too. Keep `paseo.db` in place: removing it makes the home look new, and Paseo then writes the defaults. In any home, Paseo also refuses to write a default over a `config.json` link it cannot follow.
+
+Restore `config.json` from a backup. To write one by hand instead, start from Paseo's first-run default:
+
+```json
+{
+  "version": 1,
+  "daemon": {
+    "listen": "127.0.0.1:6767",
+    "cors": { "allowedOrigins": ["https://app.paseo.sh"] },
+    "relay": { "enabled": false }
+  },
+  "app": { "baseUrl": "https://app.paseo.sh" }
+}
+```
+
+This file listens on TCP at `127.0.0.1:6767` and sets no password, and every key it leaves out takes its default, which turns the built-in agent providers, usage reports and every built-in plugin back on. Before the first start, set `daemon.listen` back to the socket if the home used one, run `paseo daemon set-password` if it had a password, set again each key the home had turned off, such as `daemon.usage.enabled`, `daemon.builtinPlugins.allow` and each provider's `enabled` flag, and set `daemon.cors` to the origins the home allowed, or none. A file without `relay` also turns the relay on.
+
 ## Precedence
 
 Managed `start` and Desktop use defaults, then `config.json`. Inherited daemon-setting environment variables are removed from their launches.

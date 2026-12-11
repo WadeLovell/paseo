@@ -18,6 +18,24 @@ Paseo 默认使用 `~/.paseo` 作为主目录。配置文件是：
 
 你可以通过设置 `PASEO_HOME` 或在 CLI 命令上使用 `--home` 来更改主目录。
 
+在新的主目录中首次启动时，Paseo 会写入默认的 `config.json`。一旦 daemon 在其中运行过，主目录里就会有 `paseo.db`，此后如果 `config.json` 丢失或变成失效的链接，Paseo 不再写入默认配置：默认值会重新启用该文件曾关闭的设置。在文件恢复之前，daemon 会拒绝启动，并把原因记录到主目录中的 `daemon.log`。正在运行的 daemon 会保留当前设置，但重新加载、配置编辑、密码修改、Tailscale 开关和工作区服务启动都会失败。重启或崩溃后它会保持停止状态，其终端也会关闭。编辑配置的 CLI 命令同样会拒绝执行。请保留 `paseo.db`：删除它会让主目录看起来像新的，Paseo 随后就会写入默认配置。在任何主目录中，Paseo 也不会在它无法解析的 `config.json` 链接上写入默认配置。
+
+请从备份恢复 `config.json`。如果要手动编写，请从 Paseo 的首次运行默认配置开始：
+
+```json
+{
+  "version": 1,
+  "daemon": {
+    "listen": "127.0.0.1:6767",
+    "cors": { "allowedOrigins": ["https://app.paseo.sh"] },
+    "relay": { "enabled": false }
+  },
+  "app": { "baseUrl": "https://app.paseo.sh" }
+}
+```
+
+这个文件通过 TCP 监听 `127.0.0.1:6767`，不设置密码，并且它省略的每个键都会取默认值，这会重新启用内置的 Agent Provider、用量报告以及所有内置插件。首次启动之前：如果主目录原先使用套接字，请把 `daemon.listen` 改回该套接字；如果原先设置了密码，请运行 `paseo daemon set-password`；重新设置主目录原先关闭的每个键，例如 `daemon.usage.enabled`、`daemon.builtinPlugins.allow` 以及每个 Provider 的 `enabled` 标志；并把 `daemon.cors` 设为主目录原先允许的来源，或不允许任何来源。不含 `relay` 的文件还会启用中继。
+
 ## 优先级 {#precedence}
 
 托管的 `start` 和桌面应用先使用默认值，再应用 `config.json`。继承来的 daemon 设置环境变量会从它们的启动环境中移除。

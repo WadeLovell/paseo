@@ -1,6 +1,7 @@
 import { resolveSpeechConfig } from "./speech/speech-config-resolver.js";
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -14,7 +15,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 
+import { resolveConfigFromPersisted } from "./config.js";
 import {
+  editPersistedConfig,
   loadPersistedConfig,
   loadPersistedConfigAsync,
   PersistedConfigSchema,
@@ -26,6 +29,17 @@ import { PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE } from "./private-files.js";
 
 const MODE_MASK = 0o777;
 const PERMISSIVE_FILE_MODE = 0o644;
+
+// Paseo's first-run default, as public-docs/configuration.md shows it for writing by hand.
+const firstRunDefault = {
+  version: 1,
+  daemon: {
+    listen: "127.0.0.1:6767",
+    cors: { allowedOrigins: ["https://app.paseo.sh"] },
+    relay: { enabled: false },
+  },
+  app: { baseUrl: "https://app.paseo.sh" },
+};
 
 function createTempHome(): string {
   return mkdtempSync(path.join(tmpdir(), "paseo-config-"));
@@ -735,6 +749,9 @@ describe("loadPersistedConfig", () => {
     try {
       const config = loadPersistedConfig(home);
       expect(config.daemon?.relay?.enabled).toBe(false);
+      const written = JSON.parse(readFileSync(path.join(home, "config.json"), "utf8"));
+      // The docs show this default for writing by hand; keep them in step.
+      expect(written).toEqual(firstRunDefault);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -795,6 +812,133 @@ describe("loadPersistedConfig", () => {
       const config = loadPersistedConfig(home);
 
       expect(config.providers).not.toHaveProperty("openai");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("config.json missing from a home that holds daemon data", () => {
+  const refusal =
+    /config\.json is missing \(or is a broken link\), but .+ already holds daemon data \(paseo\.db\)/;
+
+  function createUsedHome(): string {
+    const home = createTempHome();
+    writeFileSync(path.join(home, "paseo.db"), "");
+    return home;
+  }
+
+  test("loadPersistedConfig refuses to write the default", () => {
+    const home = createUsedHome();
+    try {
+      expect(() => loadPersistedConfig(home)).toThrow(refusal);
+      expect(existsSync(path.join(home, "config.json"))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("loadPersistedConfigAsync refuses to write the default", async () => {
+    const home = createUsedHome();
+    try {
+      await expect(loadPersistedConfigAsync(home)).rejects.toThrow(refusal);
+      expect(existsSync(path.join(home, "config.json"))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("both savers refuse to create the file and still save over an existing one", async () => {
+    const home = createUsedHome();
+    const configPath = path.join(home, "config.json");
+    try {
+      expect(() => savePersistedConfig(home, { version: 1 })).toThrow(refusal);
+      await expect(savePersistedConfigAsync(home, { version: 1 })).rejects.toThrow(refusal);
+      expect(existsSync(configPath)).toBe(false);
+
+      writeFileSync(configPath, "{}\n");
+      savePersistedConfig(home, { version: 1, daemon: { usage: { enabled: false } } });
+      expect(JSON.parse(readFileSync(configPath, "utf8")).daemon.usage.enabled).toBe(false);
+      await savePersistedConfigAsync(home, { version: 1, daemon: { usage: { enabled: true } } });
+      expect(JSON.parse(readFileSync(configPath, "utf8")).daemon.usage.enabled).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("editPersistedConfig, the `daemon config set` path, refuses and writes nothing", () => {
+    const home = createUsedHome();
+    try {
+      expect(() => editPersistedConfig(home, "daemon.usage.enabled", { value: false })).toThrow(
+        refusal,
+      );
+      expect(existsSync(path.join(home, "config.json"))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("treats a broken config.json link as missing", () => {
+    const home = createUsedHome();
+    const configPath = path.join(home, "config.json");
+    try {
+      symlinkSync(path.join(home, "gone.json"), configPath);
+      expect(() => loadPersistedConfig(home)).toThrow(refusal);
+      expect(lstatSync(configPath).isSymbolicLink()).toBe(true);
+      expect(existsSync(path.join(home, "gone.json"))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "counts a dangling paseo.db link as daemon data",
+    () => {
+      const home = createTempHome();
+      try {
+        symlinkSync(path.join(home, "elsewhere", "paseo.db"), path.join(home, "paseo.db"));
+        expect(() => loadPersistedConfig(home)).toThrow(refusal);
+        expect(existsSync(path.join(home, "config.json"))).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "never writes a default over a dangling config.json link, even in a fresh home",
+    async () => {
+      const home = createTempHome();
+      const configPath = path.join(home, "config.json");
+      try {
+        symlinkSync(path.join(home, "gone.json"), configPath);
+        expect(() => loadPersistedConfig(home)).toThrow(/is a link Paseo cannot follow/);
+        await expect(loadPersistedConfigAsync(home)).rejects.toThrow(
+          /is a link Paseo cannot follow/,
+        );
+        expect(() => savePersistedConfig(home, { version: 1 })).toThrow(
+          /is a link Paseo cannot follow/,
+        );
+        await expect(savePersistedConfigAsync(home, { version: 1 })).rejects.toThrow(
+          /is a link Paseo cannot follow/,
+        );
+        expect(lstatSync(configPath).isSymbolicLink()).toBe(true);
+        expect(existsSync(path.join(home, "gone.json"))).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("loads the first-run default written by hand, with the relay off", () => {
+    const home = createUsedHome();
+    try {
+      writeFileSync(
+        path.join(home, "config.json"),
+        `${JSON.stringify(firstRunDefault, null, 2)}\n`,
+      );
+      const persisted = loadPersistedConfig(home);
+      expect(resolveConfigFromPersisted(home, persisted, { env: {} }).relayEnabled).toBe(false);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

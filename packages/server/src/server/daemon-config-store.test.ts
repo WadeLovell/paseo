@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
@@ -212,6 +212,35 @@ describe("DaemonConfigStore", () => {
     const defaultReload = await store.reload();
     expect(defaultReload.appliedPaths).toContain("daemon.relay.requireProtectedSecurity");
     expect(store.get().relay?.requireProtectedSecurity).toBe(true);
+  });
+
+  test("refuses every config read and write once config.json is gone from a home with paseo.db", async () => {
+    const paseoHome = mkdtempSync(path.join(tmpdir(), "paseo-daemon-config-store-"));
+    tempDirs.push(paseoHome);
+    const configPath = path.join(paseoHome, "config.json");
+    writeFileSync(configPath, JSON.stringify({ version: 1, daemon: { relay: { enabled: true } } }));
+    const persisted = loadPersistedConfig(paseoHome);
+    const store = new DaemonConfigStore(paseoHome, reloadableConfig(persisted), undefined, {
+      startupPersisted: persisted,
+      reloadSource: {
+        resolve: (nextPersisted) => ({
+          mutable: reloadableConfig(nextPersisted),
+          overrideControlledPaths: [],
+        }),
+      },
+    });
+    const before = structuredClone(store.get());
+    writeFileSync(path.join(paseoHome, "paseo.db"), "");
+    rmSync(configPath);
+    const refusal = /already holds daemon data \(paseo\.db\)/;
+
+    await expect(store.patch({ relay: { enabled: false } })).rejects.toThrow(refusal);
+    await expect(store.reload()).rejects.toThrow(refusal);
+    await expect(store.persistAuthPasswordHash(null)).rejects.toThrow(refusal);
+    await expect(store.readServicePorts()).rejects.toThrow(refusal);
+
+    expect(store.get()).toEqual(before);
+    expect(existsSync(configPath)).toBe(false);
   });
 
   test("patch round-trips agent profiles through the strictly-parsed persisted config", async () => {

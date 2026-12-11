@@ -1,6 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, stat } from "node:fs/promises";
 import { PluginRegistriesSchema } from "@getpaseo/protocol/plugin-registry";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 
@@ -467,6 +467,116 @@ function getConfigPath(paseoHome: string): string {
   return path.join(paseoHome, CONFIG_FILENAME);
 }
 
+// Only the daemon creates this file, and every real start loads or creates config.json first.
+// A home that holds it without a config.json has lost its config: writing the default there
+// would turn back on what that config turned off, so the writers below refuse instead.
+const DAEMON_DATA_FILENAME = "paseo.db";
+
+function isMissingPathError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** Whether a directory entry exists, without following links; an unreadable entry gives its code. */
+type EntryProbe = "present" | "absent" | { unreadable: string };
+
+function probeEntryError(error: unknown): EntryProbe {
+  if (isMissingPathError(error)) return "absent";
+  return { unreadable: (error as NodeJS.ErrnoException).code ?? String(error) };
+}
+
+function probeEntry(filePath: string): EntryProbe {
+  try {
+    lstatSync(filePath);
+    return "present";
+  } catch (error) {
+    return probeEntryError(error);
+  }
+}
+
+async function probeEntryAsync(filePath: string): Promise<EntryProbe> {
+  try {
+    await lstat(filePath);
+    return "present";
+  } catch (error) {
+    return probeEntryError(error);
+  }
+}
+
+/**
+ * Called only when config.json cannot be read as a file. Refuses when the home holds daemon data
+ * (any entry named paseo.db, a dangling link included), when config.json is a dangling link,
+ * or when either cannot be checked.
+ */
+function configCreationRefusal(
+  paseoHome: string,
+  config: EntryProbe,
+  marker: EntryProbe,
+): Error | null {
+  const configPath = getConfigPath(paseoHome);
+  const markerPath = path.join(paseoHome, DAEMON_DATA_FILENAME);
+  const restore =
+    'Restore config.json from a backup. Before writing one by hand, read "Where config lives" ' +
+    "in the configuration docs.";
+  if (marker === "present") {
+    return new Error(
+      `[Config] ${configPath} is missing (or is a broken link), but ${paseoHome} already holds ` +
+        `daemon data (${DAEMON_DATA_FILENAME}). Paseo will not write a default config here: the ` +
+        `defaults would turn back on settings this home's config had turned off. ${restore} ` +
+        `Keep ${DAEMON_DATA_FILENAME} in place: removing it makes the home look new, and Paseo ` +
+        "then writes the defaults.",
+    );
+  }
+  if (marker !== "absent") {
+    return new Error(
+      `[Config] ${configPath} is missing or unreadable, and Paseo could not check ${markerPath} ` +
+        `(${marker.unreadable}), so it will not write a default config. ${restore}`,
+    );
+  }
+  if (config === "present") {
+    return new Error(
+      `[Config] ${configPath} is a link Paseo cannot follow. Paseo will not write a default config ` +
+        "over it. Restore the file it points to, or replace the link with your own config.json.",
+    );
+  }
+  if (config !== "absent") {
+    return new Error(
+      `[Config] Paseo could not check ${configPath} (${config.unreadable}), so it will not write ` +
+        "a default config.",
+    );
+  }
+  return null;
+}
+
+/** Refuses to create config.json where a default could replace a config the home had. */
+function assertConfigMayBeCreated(paseoHome: string): void {
+  const refusal = configCreationRefusal(
+    paseoHome,
+    probeEntry(getConfigPath(paseoHome)),
+    probeEntry(path.join(paseoHome, DAEMON_DATA_FILENAME)),
+  );
+  if (refusal) throw refusal;
+}
+
+async function assertConfigMayBeCreatedAsync(paseoHome: string): Promise<void> {
+  const refusal = configCreationRefusal(
+    paseoHome,
+    await probeEntryAsync(getConfigPath(paseoHome)),
+    await probeEntryAsync(path.join(paseoHome, DAEMON_DATA_FILENAME)),
+  );
+  if (refusal) throw refusal;
+}
+
+/** Like existsSync: any failure to reach the file counts as missing, and the guard names the cause. */
+async function configFileExists(configPath: string): Promise<boolean> {
+  try {
+    await stat(configPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function getLogger(logger: LoggerLike | undefined): LoggerLike | undefined {
   return logger?.child({ module: "config" });
 }
@@ -566,6 +676,7 @@ export function loadPersistedConfig(paseoHome: string, logger?: LoggerLike): Per
   const configPath = getConfigPath(paseoHome);
 
   if (!existsSync(configPath)) {
+    assertConfigMayBeCreated(paseoHome);
     try {
       writePrivateFileAtomicSync(
         configPath,
@@ -612,6 +723,7 @@ export async function loadPersistedConfigAsync(
         { cause: error },
       );
     }
+    await assertConfigMayBeCreatedAsync(paseoHome);
     try {
       raw = JSON.stringify(DEFAULT_PERSISTED_CONFIG, null, 2) + "\n";
       await writePrivateFileAtomic(configPath, raw);
@@ -748,6 +860,7 @@ export function savePersistedConfig(
   const configPath = getConfigPath(paseoHome);
 
   const data = serializePersistedConfig(config);
+  if (!existsSync(configPath)) assertConfigMayBeCreated(paseoHome);
 
   try {
     writePrivateFileAtomicSync(configPath, data);
@@ -779,6 +892,7 @@ export async function savePersistedConfigAsync(
 ): Promise<void> {
   const configPath = getConfigPath(paseoHome);
   const data = serializePersistedConfig(config);
+  if (!(await configFileExists(configPath))) await assertConfigMayBeCreatedAsync(paseoHome);
   try {
     await writePrivateFileAtomic(configPath, data);
     getLogger(logger)?.info(`Saved to ${configPath}`);

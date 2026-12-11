@@ -191,7 +191,7 @@ import type {
   AgentProviderRuntimeSettingsMap,
   ProviderOverride,
 } from "./agent/provider-launch-config.js";
-import { type PersistedConfig } from "./persisted-config.js";
+import { loadPersistedConfig, type PersistedConfig } from "./persisted-config.js";
 import { releaseWorkspaceServicePortPlan } from "./workspace-service-port-registry.js";
 import { ScriptHealthMonitor } from "./script-health-monitor.js";
 import { createScriptStatusEmitter } from "./script-status-projection.js";
@@ -639,11 +639,16 @@ export async function createPaseoDaemon(
   dependencies: PaseoDaemonDependencies = {},
 ): Promise<PaseoDaemon> {
   applyWindowsNoDefaultCurrentDirectoryInExePath(process.env);
+  const logger = rootLogger.child({ module: "bootstrap" });
+  // Real starts load config.json before paseo.db exists and pass it here. A daemon built without
+  // that (tests, embedders) loads it now, before anything else, so the refusal to default a home
+  // that already holds paseo.db applies to it too and stops the start before it touches the home.
+  const startupPersisted =
+    config.configReload?.startupPersisted ?? loadPersistedConfig(config.paseoHome, logger);
   // Start hardware detection at the beginning of bootstrap so it overlaps with disk/registry init
   // and does not hold up the listener when probes are slow.
   const hostMachineKindReady = primeHostMachineKind();
   configureGitProcessPolicy(config.git ?? resolveGitProcessPolicy({ env: process.env }));
-  const logger = rootLogger.child({ module: "bootstrap" });
   for (const warning of config.deprecatedConfigWarnings ?? []) {
     logger.warn(warning);
   }
@@ -667,6 +672,7 @@ export async function createPaseoDaemon(
       config,
       logger,
       dependencies,
+      startupPersisted,
       hostMachineKindReady,
       database,
       timeline,
@@ -684,6 +690,8 @@ interface PaseoDaemonAssembly {
   config: PaseoDaemonConfig;
   logger: Logger;
   dependencies: PaseoDaemonDependencies;
+  /** The config.json read at start, loaded before paseo.db was opened. */
+  startupPersisted: PersistedConfig;
   hostMachineKindReady: Promise<HostMachineKind | null>;
   database: DaemonDatabase;
   timeline: AgentTimeline;
@@ -694,6 +702,7 @@ async function assemblePaseoDaemon({
   config,
   logger,
   dependencies,
+  startupPersisted,
   hostMachineKindReady,
   database,
   timeline,
@@ -713,7 +722,7 @@ async function assemblePaseoDaemon({
   logger.info({ elapsed: elapsed() }, "Speech service created");
   const daemonConfigStore = new DaemonConfigStore(config.paseoHome, initialMutableConfig, logger, {
     relayEnabledMutable: config.relayEnabledMutable ?? true,
-    startupPersisted: config.configReload?.startupPersisted,
+    startupPersisted,
     speech: createSpeechSettingsOwner({
       paseoHome: config.paseoHome,
       env: resolveReloadEnv(config),
