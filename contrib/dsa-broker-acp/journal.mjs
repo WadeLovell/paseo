@@ -65,7 +65,9 @@ export class Journal {
       const record = await this.read(name.slice(0, -5));
       if (record.target === target && OPEN_STATUSES.has(record.status)) out.push(record);
     }
-    return out.sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
+    return out.sort((a, b) =>
+      a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0,
+    );
   }
 }
 
@@ -84,7 +86,11 @@ export const TargetLock = {
     const file = path.join(path.resolve(dir), target + ".lock");
     let handle;
     try {
-      handle = await open(file, FS.O_RDWR | FS.O_CREAT | FS.O_NOFOLLOW | FS.O_NONBLOCK | O_EXLOCK, 0o600);
+      handle = await open(
+        file,
+        FS.O_RDWR | FS.O_CREAT | FS.O_NOFOLLOW | FS.O_NONBLOCK | O_EXLOCK,
+        0o600,
+      );
     } catch (error) {
       if (BUSY.has(error?.code)) return null;
       throw journalError("TARGET_LOCK_FAILED");

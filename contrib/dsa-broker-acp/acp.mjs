@@ -66,11 +66,24 @@ export class JsonRpcPeer {
       if (Buffer.byteLength(line) > MAX_LINE_BYTES) throw new Error("too large");
       message = JSON.parse(line);
     } catch {
-      this.write({ jsonrpc: "2.0", id: null, error: { code: RPC.PARSE_ERROR, message: "Parse error" } });
+      this.write({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: RPC.PARSE_ERROR, message: "Parse error" },
+      });
       return;
     }
-    if (!message || typeof message !== "object" || Array.isArray(message) || message.jsonrpc !== "2.0") {
-      this.write({ jsonrpc: "2.0", id: null, error: { code: RPC.INVALID_REQUEST, message: "Invalid request" } });
+    if (
+      !message ||
+      typeof message !== "object" ||
+      Array.isArray(message) ||
+      message.jsonrpc !== "2.0"
+    ) {
+      this.write({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: RPC.INVALID_REQUEST, message: "Invalid request" },
+      });
       return;
     }
     const hasId = Object.hasOwn(message, "id");
@@ -110,6 +123,7 @@ export class JsonRpcPeer {
 }
 
 export function errorCode(error) {
-  if (error && typeof error.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code)) return error.code;
+  if (error && typeof error.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code))
+    return error.code;
   return "INTERNAL";
 }

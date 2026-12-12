@@ -23,10 +23,16 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const SHIM = path.join(here, "..", "shim.mjs");
 const BROKER = process.env.DSA_CONTRACT_BROKER;
 const ROOT = process.env.DSA_CONTRACT_ROOT;
-const skip = BROKER && ROOT ? false : "set DSA_CONTRACT_BROKER and DSA_CONTRACT_ROOT to run against the real broker";
+const skip =
+  BROKER && ROOT
+    ? false
+    : "set DSA_CONTRACT_BROKER and DSA_CONTRACT_ROOT to run against the real broker";
 
 function startShim(configFile) {
-  const child = spawn(process.execPath, [SHIM, "--config", configFile], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [SHIM, "--config", configFile], {
+    env: { PATH: process.env.PATH, HOME: process.env.HOME },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
   child.stderr.on("data", () => {});
   const updates = [];
   const waiters = new Map();
@@ -57,80 +63,142 @@ function startShim(configFile) {
   };
 }
 
-test("the real broker: a completed turn verifies, a declined turn is reported unresolved, and the target stays blocked", { skip, timeout: 90000 }, async () => {
-  const root = await mkdtemp(path.join(ROOT, "contract-"));
-  const sessionId = randomUUID();
-  const claudeRoot = path.join(root, "claude");
-  const inbox = path.join(path.dirname(BROKER), "duet-inbox.mjs");
-  await mkdir(claudeRoot, { mode: 0o700 });
-  await writeFile(
-    path.join(claudeRoot, "config.json"),
-    JSON.stringify({
-      version: 1,
-      enabled: true,
-      expires_at: new Date(Date.now() + 3600000).toISOString(),
-      targets: { "contract-target": { session_id: sessionId, name: "contract-session" } },
-    }),
-    { mode: 0o600 },
-  );
-  const configFile = path.join(root, "shim-config.json");
-  await writeFile(
-    configFile,
-    JSON.stringify({
-      brokerServer: BROKER,
-      target: "contract-target",
-      stateDir: path.join(root, "journal"),
-      pollMs: 200,
-      brokerState: { DUET_CLAUDE_ROOT: claudeRoot, DUET_STATE_DIR: path.join(root, "bridge"), DUET_CODEX_ROOT: path.join(root, "codex") },
-    }),
-    { mode: 0o600 },
-  );
-  const inboxRun = async (...args) =>
-    (await execFile(process.execPath, [inbox, ...args], { env: { PATH: process.env.PATH, HOME: os.userInfo().homedir, DUET_CLAUDE_ROOT: claudeRoot } })).stdout.trim();
-  // The session side: take the queued turn the way a Claude Code session does.
-  async function take() {
-    const end = Date.now() + 20000;
-    while (Date.now() < end) {
-      const out = await inboxRun("take", "--session", sessionId);
-      if (out !== "NO_DUET_TURN_QUEUED") return out;
-      await delay(200);
+test(
+  "the real broker: a completed turn verifies, a declined turn is reported unresolved, and the target stays blocked",
+  { skip, timeout: 90000 },
+  async () => {
+    const root = await mkdtemp(path.join(ROOT, "contract-"));
+    const sessionId = randomUUID();
+    const claudeRoot = path.join(root, "claude");
+    const inbox = path.join(path.dirname(BROKER), "duet-inbox.mjs");
+    await mkdir(claudeRoot, { mode: 0o700 });
+    await writeFile(
+      path.join(claudeRoot, "config.json"),
+      JSON.stringify({
+        version: 1,
+        enabled: true,
+        expires_at: new Date(Date.now() + 3600000).toISOString(),
+        targets: { "contract-target": { session_id: sessionId, name: "contract-session" } },
+      }),
+      { mode: 0o600 },
+    );
+    const configFile = path.join(root, "shim-config.json");
+    await writeFile(
+      configFile,
+      JSON.stringify({
+        brokerServer: BROKER,
+        target: "contract-target",
+        stateDir: path.join(root, "journal"),
+        pollMs: 200,
+        brokerState: {
+          DUET_CLAUDE_ROOT: claudeRoot,
+          DUET_STATE_DIR: path.join(root, "bridge"),
+          DUET_CODEX_ROOT: path.join(root, "codex"),
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const inboxRun = async (...args) =>
+      (
+        await execFile(process.execPath, [inbox, ...args], {
+          env: {
+            PATH: process.env.PATH,
+            HOME: os.userInfo().homedir,
+            DUET_CLAUDE_ROOT: claudeRoot,
+          },
+        })
+      ).stdout.trim();
+    // The session side: take the queued turn the way a Claude Code session does.
+    async function take() {
+      const end = Date.now() + 20000;
+      while (Date.now() < end) {
+        const out = await inboxRun("take", "--session", sessionId);
+        if (out !== "NO_DUET_TURN_QUEUED") return out;
+        await delay(200);
+      }
+      throw new Error("no turn was queued");
     }
-    throw new Error("no turn was queued");
-  }
-  const requestIdOf = (instruction) => /^WORK INSTRUCTION FROM DUET via duet-bridge: request ([a-f0-9-]{36}), target contract-target/.exec(instruction)?.[1];
+    const requestIdOf = (instruction) =>
+      /^WORK INSTRUCTION FROM DUET via duet-bridge: request ([a-f0-9-]{36}), target contract-target/.exec(
+        instruction,
+      )?.[1];
 
-  const shim = startShim(configFile);
-  try {
-    await shim.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
-    const { result } = await shim.request("session/new", { cwd: os.tmpdir(), mcpServers: [] });
+    const shim = startShim(configFile);
+    try {
+      await shim.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const { result } = await shim.request("session/new", { cwd: os.tmpdir(), mcpServers: [] });
 
-    const first = shim.request("session/prompt", { sessionId: result.sessionId, prompt: [{ type: "text", text: "contract prompt one" }] });
-    const instruction = await take();
-    const id = requestIdOf(instruction);
-    assert.ok(id, instruction.split("\n")[0]);
-    const nonce = /^--- Paseo prompt ([a-f0-9]{8}):/m.exec(instruction)?.[1];
-    assert.ok(nonce && instruction.includes([TURN_HEADER, promptStart(nonce), "contract prompt one", promptEnd(nonce)].join("\n")), "the broker hands over the framed Paseo turn");
-    const resultFile = path.join(root, "result.json");
-    await writeFile(resultFile, JSON.stringify({ marker: "DSA_TASK_" + id, result: "contract-ok" }), { mode: 0o600 });
-    await inboxRun("complete", "--session", sessionId, "--request", id, "--result-file", resultFile);
-    const reply = await first;
-    assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply));
-    const shown = shim.updates.filter((u) => u.update.sessionUpdate === "agent_message_chunk").map((u) => u.update.content.text);
-    assert.match(shown[0], new RegExp("^\\[Result from the durable session broker: target contract-target, session contract-session, request " + id));
-    assert.equal(shown[1], "contract-ok");
+      const first = shim.request("session/prompt", {
+        sessionId: result.sessionId,
+        prompt: [{ type: "text", text: "contract prompt one" }],
+      });
+      const instruction = await take();
+      const id = requestIdOf(instruction);
+      assert.ok(id, instruction.split("\n")[0]);
+      const nonce = /^--- Paseo prompt ([a-f0-9]{8}):/m.exec(instruction)?.[1];
+      assert.ok(
+        nonce &&
+          instruction.includes(
+            [TURN_HEADER, promptStart(nonce), "contract prompt one", promptEnd(nonce)].join("\n"),
+          ),
+        "the broker hands over the framed Paseo turn",
+      );
+      const resultFile = path.join(root, "result.json");
+      await writeFile(
+        resultFile,
+        JSON.stringify({ marker: "DSA_TASK_" + id, result: "contract-ok" }),
+        { mode: 0o600 },
+      );
+      await inboxRun(
+        "complete",
+        "--session",
+        sessionId,
+        "--request",
+        id,
+        "--result-file",
+        resultFile,
+      );
+      const reply = await first;
+      assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply));
+      const shown = shim.updates
+        .filter((u) => u.update.sessionUpdate === "agent_message_chunk")
+        .map((u) => u.update.content.text);
+      assert.match(
+        shown[0],
+        new RegExp(
+          "^\\[Result from the durable session broker: target contract-target, session contract-session, request " +
+            id,
+        ),
+      );
+      assert.equal(shown[1], "contract-ok");
 
-    const second = shim.request("session/prompt", { sessionId: result.sessionId, prompt: [{ type: "text", text: "contract prompt two" }] });
-    const id2 = requestIdOf(await take());
-    await inboxRun("fail", "--session", sessionId, "--request", id2, "--reason", "CONTRACT_DECLINED");
-    const declined = await second;
-    assert.equal(declined.error?.data?.code, "TURN_UNRESOLVED", JSON.stringify(declined));
-    assert.equal(declined.error.data.broker_error, "CONTRACT_DECLINED");
+      const second = shim.request("session/prompt", {
+        sessionId: result.sessionId,
+        prompt: [{ type: "text", text: "contract prompt two" }],
+      });
+      const id2 = requestIdOf(await take());
+      await inboxRun(
+        "fail",
+        "--session",
+        sessionId,
+        "--request",
+        id2,
+        "--reason",
+        "CONTRACT_DECLINED",
+      );
+      const declined = await second;
+      assert.equal(declined.error?.data?.code, "TURN_UNRESOLVED", JSON.stringify(declined));
+      assert.equal(declined.error.data.broker_error, "CONTRACT_DECLINED");
 
-    const third = await shim.request("session/prompt", { sessionId: result.sessionId, prompt: [{ type: "text", text: "contract prompt three" }] });
-    assert.equal(third.error?.data?.code, "BROKER_REFUSED", JSON.stringify(third));
-    assert.equal(third.error.data.broker_error, "PREVIOUS_TURN_UNRESOLVED");
-  } finally {
-    await shim.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
+      const third = await shim.request("session/prompt", {
+        sessionId: result.sessionId,
+        prompt: [{ type: "text", text: "contract prompt three" }],
+      });
+      assert.equal(third.error?.data?.code, "BROKER_REFUSED", JSON.stringify(third));
+      assert.equal(third.error.data.broker_error, "PREVIOUS_TURN_UNRESOLVED");
+    } finally {
+      await shim.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

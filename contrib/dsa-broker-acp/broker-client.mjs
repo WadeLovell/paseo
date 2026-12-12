@@ -27,7 +27,8 @@ export function brokerEnv(brokerState = {}, node = process.execPath) {
     LANG: "en_US.UTF-8",
   };
   for (const [name, value] of Object.entries(brokerState)) {
-    if (BROKER_STATE_ENV.has(name) && typeof value === "string" && path.isAbsolute(value)) env[name] = value;
+    if (BROKER_STATE_ENV.has(name) && typeof value === "string" && path.isAbsolute(value))
+      env[name] = value;
   }
   return env;
 }
@@ -64,7 +65,8 @@ export class BrokerClient {
     const fail = () => {
       if (this.exited) return;
       this.exited = true;
-      for (const waiter of this.waiters.values()) waiter.reject(new BrokerTransportError("BROKER_EXITED"));
+      for (const waiter of this.waiters.values())
+        waiter.reject(new BrokerTransportError("BROKER_EXITED"));
       this.waiters.clear();
     };
     child.on("error", fail);
@@ -73,7 +75,11 @@ export class BrokerClient {
     lines.on("line", (line) => this.onLine(line));
     await this.request(
       "initialize",
-      { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "dsa-broker-acp", version: "0.2.0" } },
+      {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "dsa-broker-acp", version: "0.2.0" },
+      },
       this.initTimeoutMs,
     );
     this.send({ jsonrpc: "2.0", method: "notifications/initialized" });
@@ -139,7 +145,8 @@ export class BrokerClient {
         throw new BrokerTransportError("BROKER_PROTOCOL");
       }
     }
-    if (!data || typeof data !== "object" || Array.isArray(data)) throw new BrokerTransportError("BROKER_PROTOCOL");
+    if (!data || typeof data !== "object" || Array.isArray(data))
+      throw new BrokerTransportError("BROKER_PROTOCOL");
     return data;
   }
 
