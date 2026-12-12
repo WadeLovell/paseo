@@ -16,13 +16,16 @@
 //   hangSendMs: hold the send this long after saving it, then answer (the loop is blocked meanwhile)
 //   hangThenRefuse: with hangSendMs, refuse with this code instead of saving
 //   startDelayMs: hold the answer to initialize this long
+//   cleared: a request ID; that turn reads as declined and since cleared by the owner (status "resolved"), and
+//     no longer holds the target
 //   storedMismatch: refuse every read of a completed turn with STORED_RESULT_MISMATCH
 //   corrupt: "marker" | "extraKey" | "target" | "resultType" (a self-consistent but wrong receipt), or
 //     "sha" | "requestId" (a receipt whose sha256 or request ID does not match)
 //   channel: the channel recorded on new turns (default "local-stdio"; null leaves the field out, as an older
 //     broker does)
 //   readDelayMs: hold every read this long before answering
-//   alerts: add claude_alerts to every answer, with the waiting minutes rising on each one
+//   alerts: add claude_alerts to every answer: true for a turn not yet taken, with the waiting minutes rising
+//     on each one, or "declined" for a declined turn
 //   journalDir: the shim's journal folder; each send records the journal status it found for its ID
 // At start it also records the names of the environment variables it received.
 import { createInterface } from "node:readline";
@@ -62,6 +65,7 @@ function receipt(t, s) {
     sha256: t.sha256 ?? null,
     error: t.error ?? null,
     ...(t.channel ? { channel: t.channel } : {}),
+    ...(t.status === "resolved" ? { note: "Cleared only to free the target." } : {}),
   };
   if (t.status === "completed" && s.corrupt) {
     if (s.corrupt === "target") r.target = "claude-other";
@@ -140,7 +144,9 @@ async function call(name, args) {
     const t = state.turns[key];
     if (!t) return { error: "REQUEST_NOT_FOUND" };
     t.reads += 1;
-    if (
+    if (t.request_id === s.cleared)
+      Object.assign(t, { status: "resolved", error: "DECLINED_OR_FAILED" });
+    else if (
       (t.status === "queued" || t.status === "claimed") &&
       t.reads >= (s.completeAfterReads ?? 1)
     ) {
@@ -190,15 +196,20 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     continue;
   }
   let data = await call(msg.params?.name, msg.params?.arguments ?? {});
-  if (script().alerts) {
+  const { alerts } = script();
+  if (alerts) {
+    const declined = alerts === "declined";
     const alert = (target, request_id) => ({
       target,
       request_id,
       session_name: "fake-session",
       created_at: "2026-01-01T00:00:00.000Z",
-      queued_minutes: alertMinutes,
-      reason: "ok",
-      action: "The session has not taken it. If it is closed, resume that same session.",
+      queued_minutes: declined ? null : alertMinutes,
+      reason: declined ? "declined" : "ok",
+      ...(declined ? { detail: "NEEDS_OWNER" } : {}),
+      action: declined
+        ? "Only the owner can clear it."
+        : "The session has not taken it. If it is closed, resume that same session.",
       channel: "local-stdio",
     });
     data = { ...data, claude_alerts: [alert("claude-test", "x"), alert("claude-other", "y")] };

@@ -102,8 +102,9 @@ fails with `BROKER_REFUSED` and `INVALID_TURN_TEXT`; reword it and send it again
    provenance line. The broker also checks the stored result against its sha256 on every read.
 
 5. **An unresolved turn is reported, never resent.** A session that declines a turn leaves it unresolved. The
-   broker then keeps the target blocked, for Duet as well as Paseo, until the owner clears it by hand. Later
-   prompts get the broker's refusal (`BROKER_REFUSED`, `PREVIOUS_TURN_UNRESOLVED`).
+   broker then keeps the target blocked, for every sender, until the owner clears it. Later prompts get the
+   broker's refusal (`BROKER_REFUSED`, `PREVIOUS_TURN_UNRESOLVED`). A cleared turn (broker status `resolved`)
+   is still reported as declined, because clearing only frees the target.
 6. **Earlier turns come first.** Before any send, each turn this agent left open for the target is read
    again:
    - one still running blocks the new prompt with `PREVIOUS_TURN_OPEN`;
@@ -222,11 +223,12 @@ target session.** Paseo clients can also open terminals, so the daemon already t
 - **Environment.** Paseo applies a client's environment variables after the provider's own. A variable such
   as `NODE_OPTIONS` therefore reaches this agent's own Node process. That adds nothing while a Paseo client can
   also open terminals. It matters if terminals are ever withheld from clients.
-- **Alerts.** Broker alerts are passed on as a thought, with how long the turn has waited and what the broker
-  says to do, only for this agent's own target and only when they change.
-- **The open slot is shared.** A Claude Code session has one broker target, shared by Paseo and Duet. A Paseo
-  turn holds the session's single open turn until the session finishes it, and a declined one until the owner
-  clears it. Duet's queued-turn alerts will also list it.
+- **Alerts.** Broker alerts are passed on as a thought, only for this agent's own target and only when
+  they change. Each names a turn still waiting and how long it has waited, a declined turn and its reason code,
+  or a record the broker cannot read, with what the broker says to do about it.
+- **The open slot is shared.** A Claude Code session has one broker target, shared by Paseo, Duet and any
+  other sender the broker accepts. A Paseo turn holds the session's single open turn until the session finishes
+  it, and a declined one until the owner clears it. Other senders' alerts will also list it.
 
 ## Sessions
 
@@ -239,7 +241,7 @@ If the broker keeps refusing a read for a request in the journal, every prompt f
 for that request:
 
 - read the request with the broker's `claude_read_result`;
-- then set its journal file's `status` by hand: `not_sent`, `unresolved` or `completed`.
+- then set its journal file's `status` by hand: `not_sent`, `unresolved`, `resolved` or `completed`.
 
 If a journal file cannot be read as JSON, every prompt fails with `JOURNAL_UNREADABLE`, naming the file,
 whichever target it is for. Look the request up in the broker, then repair the file or move it out of `stateDir`.
@@ -262,10 +264,10 @@ cover:
 - a broker that exits before or after saving;
 - a slow send;
 - refusals;
-- unresolved turns;
+- unresolved turns, and ones the owner has cleared since;
 - stored-result and receipt verification failures;
 - cancel, before the send, after it, and during a stalled broker call;
-- late results, including one that arrives after Paseo has closed the connection;
+- late results and cleared turns, including ones that arrive after Paseo has closed the connection;
 - a broker that does not record the channel, and one that refuses a look-alike header;
 - an unreadable journal record;
 - the per-target lock;
@@ -275,8 +277,9 @@ cover:
 - that neither the journal, stderr nor the broker's environment carries turn text or the agent's environment.
 
 `test/contract.test.mjs` runs the same agent against the real broker on throwaway state. It covers how the
-broker labels the turn, a completed turn, a refused look-alike header, a declined turn and the blocked target
-that follows. It is skipped unless two variables are set, so run it whenever the broker changes:
+broker labels the turn, a completed turn, a refused look-alike header, a declined turn, the blocked target
+that follows and, where the broker supports it, the owner's clearing. It is skipped unless two variables are
+set, so run it whenever the broker changes:
 
 - `DSA_CONTRACT_BROKER`: the broker's `server.mjs`;
 - `DSA_CONTRACT_ROOT`: a dedicated, empty folder inside the broker's allowed state area.
