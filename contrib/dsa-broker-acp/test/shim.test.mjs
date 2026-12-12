@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -27,8 +27,12 @@ async function setup(script = {}, config = {}) {
   const journalDir = path.join(root, "journal");
   await mkdir(brokerDir);
   const ctx = { root, brokerDir, journalDir, configFile: path.join(root, "shim-config.json") };
-  ctx.script = (s) =>
-    writeFile(path.join(brokerDir, "script.json"), JSON.stringify({ journalDir, ...s }));
+  // Replaced in one step, so a broker reading it meanwhile never sees half a file.
+  ctx.script = async (s) => {
+    const file = path.join(brokerDir, "script.json");
+    await writeFile(file + ".tmp", JSON.stringify({ journalDir, ...s }));
+    await rename(file + ".tmp", file);
+  };
   await ctx.script(script);
   await writeFile(
     ctx.configFile,
@@ -583,6 +587,73 @@ test("a turn that finished after a cancel is shown before anything new is sent",
   }
 });
 
+test(
+  "a stopped turn that was declined and then cleared does not block later prompts",
+  T,
+  async () => {
+    const ctx = await setup({ completeAfterReads: 100000 });
+    const shim = shimFor(ctx);
+    try {
+      const sessionId = await newSession(shim);
+      const pending = shim.request("session/prompt", { sessionId, prompt: text("hello") });
+      await waitForStatusThought(shim);
+      shim.notify("session/cancel", { sessionId });
+      assert.equal((await pending).result?.stopReason, "cancelled");
+      const [{ request_id: first }] = await journal(ctx);
+      await ctx.script({ cleared: first, result: "second-result-xyz" });
+      const next = await shim.request("session/prompt", { sessionId, prompt: text("again") });
+      assert.equal(next.result?.stopReason, "end_turn", JSON.stringify(next));
+      assert.equal(chunks(shim, "agent_message_chunk")[1], "second-result-xyz");
+      assert.ok(
+        chunks(shim, "agent_thought_chunk").includes(
+          `Earlier request ${first} ended unresolved (DECLINED_OR_FAILED), and the owner has since cleared it; it was not resent.`,
+        ),
+        "the cleared turn is reported as declined, not as done",
+      );
+      assert.deepEqual(
+        (await journal(ctx)).map((r) => r.status),
+        ["resolved", "completed"],
+      );
+      const reads = async () =>
+        (await calls(ctx.brokerDir)).filter(
+          (c) => c.name === "claude_read_result" && c.args.request_id === first,
+        ).length;
+      const before = await reads();
+      const third = await shim.request("session/prompt", { sessionId, prompt: text("once more") });
+      assert.equal(third.result?.stopReason, "end_turn", JSON.stringify(third));
+      assert.equal(await reads(), before, "a cleared turn is settled and is not read again");
+      assert.equal((await sends(ctx.brokerDir)).length, 3);
+    } finally {
+      await shim.close();
+      await ctx.cleanup();
+    }
+  },
+);
+
+test("a turn declined and cleared between two reads is reported as declined", T, async () => {
+  const ctx = await setup({ completeAfterReads: 100000 });
+  const shim = shimFor(ctx);
+  try {
+    const sessionId = await newSession(shim);
+    const pending = shim.request("session/prompt", { sessionId, prompt: text("hello") });
+    await waitForStatusThought(shim);
+    const [{ request_id: id }] = await journal(ctx);
+    await ctx.script({ completeAfterReads: 100000, cleared: id });
+    const reply = await pending;
+    assert.equal(errorCode(reply), "TURN_UNRESOLVED", JSON.stringify(reply));
+    assert.equal(reply.error.data.broker_error, "DECLINED_OR_FAILED");
+    assert.match(
+      reply.error.message,
+      /and the owner has since cleared it\. It will not be resent\./,
+    );
+    assert.equal((await journal(ctx))[0].status, "resolved");
+    assert.equal(messages(shim), "", "nothing is shown as a result");
+  } finally {
+    await shim.close();
+    await ctx.cleanup();
+  }
+});
+
 test("a cancel that arrives before the send stops the send", T, async () => {
   const ctx = await setup({ startDelayMs: 1500 });
   const shim = shimFor(ctx);
@@ -709,6 +780,24 @@ test("broker alerts are passed on as a thought", T, async () => {
       "only this target's alerts are passed on",
     );
     assert.equal((await sends(ctx.brokerDir)).length, 1);
+  } finally {
+    await shim.close();
+    await ctx.cleanup();
+  }
+});
+
+test("an alert for a declined turn says the target is blocked", T, async () => {
+  const ctx = await setup({ alerts: "declined" });
+  const shim = shimFor(ctx);
+  try {
+    const sessionId = await newSession(shim);
+    await shim.request("session/prompt", { sessionId, prompt: text("hello") });
+    assert.deepEqual(
+      chunks(shim, "agent_thought_chunk").filter((t) => t.startsWith("Broker alert")),
+      [
+        "Broker alert for claude-test: the session declined request x or could not finish it (NEEDS_OWNER), so the target is blocked. Only the owner can clear it.",
+      ],
+    );
   } finally {
     await shim.close();
     await ctx.cleanup();

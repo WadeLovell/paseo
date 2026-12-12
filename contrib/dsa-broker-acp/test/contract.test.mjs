@@ -15,7 +15,7 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { TURN_HEADER, promptStart, promptEnd } from "../shim.mjs";
 
 const execFile = promisify(execFileCb);
@@ -54,6 +54,8 @@ function startShim(configFile) {
         waiters.set(id, resolve);
         child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
       }),
+    notify: (method, params) =>
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n"),
     close: async () => {
       child.stdin.end();
       const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
@@ -64,9 +66,9 @@ function startShim(configFile) {
 }
 
 test(
-  "the real broker: a turn is marked as a local client's, a completed turn verifies, a look-alike header is refused, a declined turn is reported unresolved, and the target stays blocked",
+  "the real broker: a turn is marked as a local client's, a completed turn verifies, a look-alike header is refused, a declined turn is reported unresolved, and the target stays blocked until the owner clears it",
   { skip, timeout: 90000 },
-  async () => {
+  async (t) => {
     const root = await mkdtemp(path.join(ROOT, "contract-"));
     const sessionId = randomUUID();
     const claudeRoot = path.join(root, "claude");
@@ -207,6 +209,69 @@ test(
       });
       assert.equal(third.error?.data?.code, "BROKER_REFUSED", JSON.stringify(third));
       assert.equal(third.error.data.broker_error, "PREVIOUS_TURN_UNRESOLVED");
+
+      // The owner's clearing, as the broker's own command does it. Older brokers have none.
+      const { ClaudeTarget } = await import(
+        pathToFileURL(path.join(path.dirname(BROKER), "claude-target.mjs"))
+      );
+      if (typeof ClaudeTarget.prototype.resolve !== "function") {
+        t.diagnostic("this broker cannot clear a declined turn, so that part was not tested");
+        return;
+      }
+      const clear = (requestId) =>
+        new ClaudeTarget({ root: claudeRoot }).resolve("contract-target", requestId, {
+          by: "contract-test",
+          said: "clear it",
+        });
+      await clear(id2);
+
+      // Stopped in Paseo, then declined, then cleared: the next prompt reports it and goes ahead.
+      const fourth = shim.request("session/prompt", {
+        sessionId: result.sessionId,
+        prompt: [{ type: "text", text: "contract prompt four" }],
+      });
+      const id4 = requestIdOf(await take());
+      shim.notify("session/cancel", { sessionId: result.sessionId });
+      assert.equal((await fourth).result?.stopReason, "cancelled");
+      await inboxRun(
+        "fail",
+        "--session",
+        sessionId,
+        "--request",
+        id4,
+        "--reason",
+        "CONTRACT_AGAIN",
+      );
+      await clear(id4);
+      const fifth = shim.request("session/prompt", {
+        sessionId: result.sessionId,
+        prompt: [{ type: "text", text: "contract prompt five" }],
+      });
+      const id5 = requestIdOf(await take());
+      await writeFile(
+        resultFile,
+        JSON.stringify({ marker: "DSA_TASK_" + id5, result: "contract-ok-again" }),
+        { mode: 0o600 },
+      );
+      await inboxRun(
+        "complete",
+        "--session",
+        sessionId,
+        "--request",
+        id5,
+        "--result-file",
+        resultFile,
+      );
+      const last = await fifth;
+      assert.equal(last.result?.stopReason, "end_turn", JSON.stringify(last));
+      assert.ok(
+        shim.updates.some(
+          (u) =>
+            u.update.content?.text ===
+            `Earlier request ${id4} ended unresolved (CONTRACT_AGAIN), and the owner has since cleared it; it was not resent.`,
+        ),
+        "the cleared turn is reported as declined",
+      );
     } finally {
       await shim.close();
       await rm(root, { recursive: true, force: true });

@@ -17,12 +17,27 @@ import { JsonRpcPeer, RpcError, RPC, errorCode } from "./acp.mjs";
 import { BrokerClient, BrokerTransportError, brokerEnv } from "./broker-client.mjs";
 import { Journal, TargetLock } from "./journal.mjs";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.3.1";
 export const ACP_PROTOCOL_VERSION = 1;
 export const TEXT_LIMIT_BYTES = 32768; // the broker's limit for a Claude turn's text
 export const LINE_LIMIT_BYTES = 60000; // the broker's stdio mode refuses lines over 65,536 bytes
 const TOOLS = { send: "claude_send_turn", read: "claude_read_result" };
 const RUNNING = new Set(["queued", "claimed"]);
+// Both mean the session declined the turn or could not finish it. "resolved" also means the owner has since
+// cleared it, which only frees the target, so it must never read as done.
+const DECLINED = new Set(["unresolved", "resolved"]);
+const declinedWords = (receipt) =>
+  `ended unresolved${receipt.error ? ` (${receipt.error})` : ""}` +
+  (receipt.status === "resolved" ? ", and the owner has since cleared it" : "");
+
+function alertWords(alert) {
+  const code = alert.detail ? ` (${alert.detail})` : "";
+  if (Number.isInteger(alert.queued_minutes))
+    return `request ${alert.request_id} has waited ${alert.queued_minutes} minutes for the session to take it`;
+  if (alert.reason === "declined")
+    return `the session declined request ${alert.request_id} or could not finish it${code}, so the target is blocked`;
+  return `a record cannot be read${alert.request_id ? ` (request ${alert.request_id})` : ""}${alert.detail ? `: ${alert.detail}` : ""}`;
+}
 const LABEL = /^[a-z][a-z0-9-]{0,31}$/;
 const READ_ATTEMPTS = 3;
 // The channel the broker records for a turn sent over its stdio mode. A broker that does not record it would
@@ -277,12 +292,9 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
     if (!summary) return;
     log({ event: "broker_alerts", count: alerts.length });
     for (const a of alerts) {
-      const what = Number.isInteger(a.queued_minutes)
-        ? `request ${a.request_id} has waited ${a.queued_minutes} minutes for the session to take it`
-        : `a record cannot be read${a.request_id ? ` (request ${a.request_id})` : ""}${a.detail ? `: ${a.detail}` : ""}`;
       thought(
         sessionId,
-        `Broker alert for ${a.target}: ${what}.${typeof a.action === "string" ? " " + a.action : ""}`,
+        `Broker alert for ${a.target}: ${alertWords(a)}.${typeof a.action === "string" ? " " + a.action : ""}`,
       );
     }
   }
@@ -362,8 +374,8 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
   // Before any new send: every turn this agent left open for the target is read again.
   // - Still running: the new prompt is refused, with no send.
   // - Completed: its result is shown now, and the new prompt is not sent, so the same work is not asked twice.
-  // - Unresolved, or never sent: recorded, and the new prompt goes ahead (the broker refuses it while the
-  //   target is blocked).
+  // - Declined, cleared by the owner since, or never sent: recorded, and the new prompt goes ahead (the broker
+  //   refuses it while the target is blocked).
   async function reattach(sessionId, active) {
     let shownLate = null;
     for (const record of await openRecords()) {
@@ -451,7 +463,7 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
         shownLate = shownLate ?? record.request_id;
         continue;
       }
-      if (receipt.status !== "unresolved") {
+      if (!DECLINED.has(receipt.status)) {
         throw fail(
           "UNEXPECTED_STATUS",
           `The broker reported an unknown status for earlier request ${record.request_id}`,
@@ -461,16 +473,16 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
       await journal.update(
         record.request_id,
         {
-          status: "unresolved",
+          status: receipt.status,
           broker_status: receipt.status,
           broker_error: receipt.error ?? null,
         },
         now,
       );
-      log({ event: "reattach_unresolved", request_id: record.request_id });
+      log({ event: "reattach_" + receipt.status, request_id: record.request_id });
       thought(
         sessionId,
-        `Earlier request ${record.request_id} ended ${receipt.status}${receipt.error ? " (" + receipt.error + ")" : ""}; it was not resent.`,
+        `Earlier request ${record.request_id} ${declinedWords(receipt)}; it was not resent.`,
       );
     }
     return shownLate;
@@ -731,11 +743,11 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
           log({ event: "completed", request_id: requestId });
           return { stopReason: "end_turn" };
         }
-        if (receipt.status === "unresolved") {
+        if (DECLINED.has(receipt.status)) {
           await journal.update(
             requestId,
             {
-              status: "unresolved",
+              status: receipt.status,
               broker_status: receipt.status,
               broker_error: receipt.error ?? null,
             },
@@ -743,7 +755,7 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
           );
           throw fail(
             "TURN_UNRESOLVED",
-            `Request ${requestId} ended unresolved${receipt.error ? " (" + receipt.error + ")" : ""}. It will not be resent.`,
+            `Request ${requestId} ${declinedWords(receipt)}. It will not be resent.`,
             {
               request_id: requestId,
               broker_error: receipt.error ?? null,
