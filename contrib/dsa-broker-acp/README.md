@@ -122,9 +122,11 @@ fails with `BROKER_REFUSED` and `INVALID_TURN_TEXT`; reword it and send it again
 
 The target lock can be released while a broker child still holds a send: when the send gets no answer within
 `sendTimeoutMs` (120 seconds by default), when the prompt is cancelled during the send, or when only this agent
-is killed just after writing it. Another agent process could then read the request as missing and record it as
-`not_sent`. If the old send then lands, its result is not shown in Paseo; it stays in the broker's record. The
-broker's one-open-turn rule still stops a second turn from running.
+is killed just after writing it. Another agent process then finds no such request in the broker. Until
+`sendTimeoutMs` has passed since the send, it refuses its own prompt with `SEND_UNCERTAIN` and says when to try
+again. After that it records the earlier request as `not_sent`. A send stalled even longer can still land: the
+session then carries it out, its result is not shown in Paseo, and it stays in the broker's record. The broker
+never lets two turns for one target be open at the same time.
 
 ## Not supported: the Codex kind
 
@@ -184,11 +186,11 @@ Example provider entry in `$PASEO_HOME/config.json`:
 }
 ```
 
-Disable every other built-in provider the same way; `paseo provider ls` lists them. They are on by default and
-run outside the broker. Run the agent from a copy pinned at a reviewed commit, not from a working clone, where
-switching branches changes the running code.
+Disable every other built-in provider the same way; `paseo provider ls` lists them. Most are on by default,
+and all of them run outside the broker. Run the agent from a copy pinned at a reviewed commit, not from a
+working clone, where switching branches changes the running code.
 
-**One agent folder, many sessions.** A provider reaches one target. To reach another session, add another
+**One provider, one session.** A provider reaches one target. To reach another session, add another
 provider with its own config file; they can share one `stateDir`.
 
 **The folder is not passed on.** Paseo asks for a folder for each agent. The turn runs in the target session's

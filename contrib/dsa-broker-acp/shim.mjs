@@ -203,7 +203,10 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
   const sessions = new Map();
   let broker = null;
   let starting = null;
+  let closing = false;
   let wrongChannel = false;
+  // Which broker child took each send, so a later "not found" from that same child is known to be final.
+  const sentBy = new Map();
 
   const update = (sessionId, kind, text) =>
     peer.notify("session/update", {
@@ -221,6 +224,8 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
   // One start at a time: a prompt that stopped waiting for a slow start must not leave the next prompt with a
   // broker that has not finished starting.
   function brokerClient() {
+    // A read abandoned by a cancelled prompt may still be retrying; it must not start a broker nobody closes.
+    if (closing) return Promise.reject(fail("AGENT_CLOSING", "This agent is closing"));
     if (!starting) {
       if (broker?.alive) return Promise.resolve(broker);
       starting = startBroker().finally(() => {
@@ -362,8 +367,23 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
       const receipt = await orStop(active, readTurn(record.request_id));
       noteAlerts(sessionId, receipt);
       if (refused(receipt) && receipt.error === "REQUEST_NOT_FOUND") {
-        // Under the target lock no send of this agent's is in flight, so an earlier send that the broker
-        // does not know never landed. A turn the broker once acknowledged and no longer knows is recorded
+        // A broker child started by another agent process may still hold this send. Until that send would have
+        // timed out, "not found" is not final, and a second turn could end up running after the first.
+        const age = now() - Date.parse(record.created_at);
+        if (
+          record.status !== "open" &&
+          age < config.sendTimeoutMs &&
+          !(broker && sentBy.get(record.request_id) === broker)
+        ) {
+          throw fail(
+            "SEND_UNCERTAIN",
+            `Nothing was sent. An earlier send, request ${record.request_id}, was never confirmed and may still land. ` +
+              `Try again in ${Math.ceil((config.sendTimeoutMs - age) / 1000)} seconds.`,
+            { request_id: record.request_id },
+          );
+        }
+        // Otherwise no send of this agent's is in flight, so an earlier send that the broker does not know
+        // never landed. A turn the broker once acknowledged and no longer knows is recorded
         // as missing, not as unsent.
         const status = record.status === "open" ? "missing_at_broker" : "not_sent";
         await journal.update(record.request_id, { status, broker_error: "REQUEST_NOT_FOUND" }, now);
@@ -473,11 +493,6 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
     }
     const prompted = blocks.map((block) => block.text).join("\n\n");
     if (!prompted.trim()) throw fail("EMPTY_PROMPT", "The prompt is empty");
-    if (FRAME_MARKERS.some((marker) => marker.test(fold(prompted))))
-      throw fail(
-        "FRAME_MARKER_IN_PROMPT",
-        "The prompt contains text that imitates the broker's or this agent's framing",
-      );
     const text = turnText(prompted, randomUUID().slice(0, 8));
     const bytes = Buffer.byteLength(prompted);
     const room = TEXT_LIMIT_BYTES - (Buffer.byteLength(text) - bytes);
@@ -485,6 +500,12 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
       throw fail(
         "TEXT_TOO_LARGE",
         `The prompt is ${bytes} bytes; the broker's limit leaves ${room} bytes for it after this agent's header`,
+      );
+    const folded = fold(prompted);
+    if (FRAME_MARKERS.some((marker) => marker.test(folded)))
+      throw fail(
+        "FRAME_MARKER_IN_PROMPT",
+        "The prompt contains text that imitates the broker's or this agent's framing",
       );
     const probeLine = JSON.stringify({
       jsonrpc: "2.0",
@@ -563,6 +584,7 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
           `The turn runs in that session's own folder, not in this agent's folder (${session.cwd}).`,
       );
 
+      sentBy.set(requestId, client);
       let receipt;
       try {
         receipt = await orStop(
@@ -831,7 +853,10 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
     onRequest,
     onNotification,
     cancelAll: () => sessions.forEach(cancel),
-    close: () => broker?.close(),
+    close: () => {
+      closing = true;
+      broker?.close();
+    },
     config,
     problems,
   };

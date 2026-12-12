@@ -12,7 +12,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { canonical, TURN_HEADER, promptStart, promptEnd } from "../shim.mjs";
+import { canonical, createAgent, TURN_HEADER, promptStart, promptEnd } from "../shim.mjs";
+import { BrokerTransportError } from "../broker-client.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SHIM = path.join(here, "..", "shim.mjs");
@@ -538,8 +539,13 @@ test(
       const [record] = await journal(ctx);
       assert.equal(record.status, "open");
       assert.ok(record.cancelled_at);
+      await ctx.script({ completeAfterReads: 100000, alerts: true });
       const next = await shim.request("session/prompt", { sessionId, prompt: text("again") });
       assert.equal(errorCode(next), "PREVIOUS_TURN_OPEN");
+      assert.ok(
+        chunks(shim, "agent_thought_chunk").some((c) => /^Broker alert for claude-test/.test(c)),
+        "the broker's alert is passed on when the earlier turn is read again",
+      );
       assert.equal((await sends(ctx.brokerDir)).length, 1);
     } finally {
       await shim.close();
@@ -816,7 +822,7 @@ test(
   T,
   async () => {
     const ctx = await setup(
-      { completeAfterReads: 2, readDelayMs: 700, result: "result-after-close" },
+      { completeAfterReads: 2, readDelayMs: 1500, result: "result-after-close" },
       { pollMs: 100 },
     );
     const first = shimFor(ctx);
@@ -834,6 +840,18 @@ test(
       assert.equal(record.status, "open");
       assert.equal(record.broker_status, "completed");
       assert.equal(record.shown_at, undefined);
+      // The same holds when the next agent loses its connection while it reads the earlier turn.
+      const middle = shimFor(ctx);
+      const m = await newSession(middle);
+      middle.request("session/prompt", { sessionId: m, prompt: text("next") });
+      await waitFor(
+        async () =>
+          (await calls(ctx.brokerDir)).filter((c) => c.name === "claude_read_result").length === 3,
+      );
+      await middle.close();
+      const [still] = await journal(ctx);
+      assert.equal(still.status, "open");
+      assert.equal(still.shown_at, undefined);
       await ctx.script({ readDelayMs: 0 });
       const second = shimFor(ctx);
       try {
@@ -899,6 +917,124 @@ test("an unreadable journal record stops the send and names the file", T, async 
     assert.equal((await sends(ctx.brokerDir)).length, 0);
   } finally {
     await shim.close();
+    await ctx.cleanup();
+  }
+});
+
+test(
+  "a send cancelled in flight blocks another agent process until it would have timed out",
+  T,
+  async () => {
+    const ctx = await setup({
+      hangSendMs: 5000,
+      hangThenRefuse: "TARGET_BUSY_OR_RECOVERY_REQUIRED",
+    });
+    const first = shimFor(ctx);
+    try {
+      const a = await newSession(first);
+      const pending = first.request("session/prompt", { sessionId: a, prompt: text("hello") });
+      await waitFor(async () =>
+        (await calls(ctx.brokerDir)).some((c) => c.name === "claude_send_turn"),
+      );
+      first.notify("session/cancel", { sessionId: a });
+      assert.equal((await pending).result?.stopReason, "cancelled");
+      assert.equal((await journal(ctx))[0].status, "send_uncertain");
+      const second = shimFor(ctx);
+      try {
+        const b = await newSession(second);
+        const reply = await second.request("session/prompt", {
+          sessionId: b,
+          prompt: text("next"),
+        });
+        assert.equal(errorCode(reply), "SEND_UNCERTAIN", JSON.stringify(reply));
+        assert.match(reply.error.message, /Try again in \d+ seconds/);
+        assert.equal((await journal(ctx))[0].status, "send_uncertain");
+        assert.equal((await sends(ctx.brokerDir)).length, 1);
+      } finally {
+        await second.close();
+      }
+      // The process that made the send reads behind it in the same broker child, so its answer is final.
+      await ctx.script({});
+      const reply = await first.request("session/prompt", { sessionId: a, prompt: text("again") });
+      assert.equal(reply.result?.stopReason, "end_turn", JSON.stringify(reply));
+      assert.deepEqual(
+        (await journal(ctx)).map((r) => r.status),
+        ["not_sent", "completed"],
+      );
+    } finally {
+      await first.close();
+      await ctx.cleanup();
+    }
+  },
+);
+
+test(
+  "a cancel during a slow broker start leaves one start under way, and the next prompt uses it",
+  T,
+  async () => {
+    const ctx = await setup({ startDelayMs: 4500 });
+    const shim = shimFor(ctx);
+    try {
+      const sessionId = await newSession(shim);
+      const pending = shim.request("session/prompt", { sessionId, prompt: text("hello") });
+      await waitFor(async () => (await calls(ctx.brokerDir)).some((c) => c.event === "start"));
+      shim.notify("session/cancel", { sessionId });
+      assert.equal((await pending).result?.stopReason, "cancelled");
+      const next = await shim.request("session/prompt", { sessionId, prompt: text("again") });
+      assert.equal(next.result?.stopReason, "end_turn", JSON.stringify(next));
+      assert.equal((await calls(ctx.brokerDir)).filter((c) => c.event === "start").length, 1);
+      assert.equal((await sends(ctx.brokerDir)).length, 1);
+    } finally {
+      await shim.close();
+      await ctx.cleanup();
+    }
+  },
+);
+
+test("a closing agent starts no new broker for a read it has stopped waiting for", T, async () => {
+  const ctx = await setup();
+  try {
+    // In process, with a stub broker, so the read fails exactly when the test says so.
+    let made = 0;
+    let failRead;
+    const reading = new Promise((resolveReading) => {
+      ctx.makeBroker = () => {
+        made += 1;
+        return {
+          alive: true,
+          start: async () => {},
+          close() {
+            this.alive = false;
+          },
+          callTool: async (name, args) => {
+            if (name === "claude_send_turn")
+              return { ...args, text: undefined, status: "queued", channel: "local-stdio" };
+            return new Promise((_, reject) => {
+              failRead = () => reject(new BrokerTransportError("BROKER_EXITED"));
+              resolveReading();
+            });
+          },
+        };
+      };
+    });
+    const events = [];
+    const agent = createAgent({
+      argv: ["--config", ctx.configFile],
+      peer: { notify() {}, closed: false },
+      log: (record) => events.push(record.event),
+      makeBroker: ctx.makeBroker,
+    });
+    const { sessionId } = await agent.onRequest("session/new", { cwd: "/tmp" });
+    const pending = agent.onRequest("session/prompt", { sessionId, prompt: text("hello") });
+    await reading;
+    agent.cancelAll();
+    assert.deepEqual(await pending, { stopReason: "cancelled" });
+    agent.close();
+    failRead();
+    await waitFor(async () => events.includes("broker_read_retry"));
+    await delay(500); // five times the pause before the retry
+    assert.equal(made, 1);
+  } finally {
     await ctx.cleanup();
   }
 });
