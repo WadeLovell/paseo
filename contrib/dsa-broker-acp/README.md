@@ -128,9 +128,9 @@ The target lock can be released while a broker child still holds a send: when th
 is killed just after writing it. Another agent process then finds no such request in the broker. Until
 `sendTimeoutMs` plus 5 seconds has passed since the send, it refuses its own prompt with
 `PREVIOUS_SEND_UNCERTAIN` and says when to try again. After that it records the earlier request as
-`not_sent`. A send stalled even longer can still land: the session then carries it out, its result is not
-shown in Paseo, and it stays in the broker's record. The broker never lets two turns for one target be open at
-the same time.
+`not_sent`. A send stalled even longer can still land, as can one in flight when the computer's clock is set
+back by more than that time. The session then carries it out, its result is not shown in Paseo, and it stays in
+the broker's record. The broker never lets two turns for one target be open at the same time.
 
 ## Not supported: the Codex kind
 

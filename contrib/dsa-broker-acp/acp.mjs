@@ -55,7 +55,7 @@ export class JsonRpcPeer {
     try {
       this.onInputEnd();
     } catch {}
-    await Promise.allSettled([...pending]);
+    await Promise.allSettled(pending);
   }
 
   async handleLine(line) {

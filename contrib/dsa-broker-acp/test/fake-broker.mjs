@@ -38,22 +38,19 @@ const stateFile = path.join(dir, "state.json");
 const callsFile = path.join(dir, "calls.jsonl");
 const logCall = (record) => appendFileSync(callsFile, JSON.stringify(record) + "\n");
 logCall({ event: "start", env: Object.keys(process.env).sort() });
-const canonical = (v) =>
-  Array.isArray(v)
-    ? "[" + v.map(canonical).join(",") + "]"
-    : v !== null && typeof v === "object"
-      ? "{" +
-        Object.keys(v)
-          .sort()
-          .map((k) => JSON.stringify(k) + ":" + canonical(v[k]))
-          .join(",") +
-        "}"
-      : JSON.stringify(v);
+function canonical(v) {
+  if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  const members = Object.keys(v)
+    .sort()
+    .map((k) => JSON.stringify(k) + ":" + canonical(v[k]));
+  return "{" + members.join(",") + "}";
+}
 const sha = (t) => createHash("sha256").update(t).digest("hex");
 const load = () =>
   existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { turns: {} };
 const save = (s) => writeFileSync(stateFile, JSON.stringify(s));
-const OPEN = ["queued", "claimed", "unresolved"];
+const OPEN = new Set(["queued", "claimed", "unresolved"]);
 
 function receipt(t, s) {
   const r = {
@@ -71,12 +68,13 @@ function receipt(t, s) {
     else if (s.corrupt === "requestId") r.request_id = "00000000-0000-0000-0000-000000000000";
     else if (s.corrupt === "sha") r.sha256 = sha("another result");
     else {
-      const result =
-        s.corrupt === "marker"
-          ? { marker: "DSA_TASK_00000000-0000-0000-0000-000000000000", result: t.result.result }
-          : s.corrupt === "extraKey"
-            ? { ...t.result, extra: "x" }
-            : { marker: t.result.marker, result: 42 };
+      let result = { marker: t.result.marker, result: 42 };
+      if (s.corrupt === "marker")
+        result = {
+          marker: "DSA_TASK_00000000-0000-0000-0000-000000000000",
+          result: t.result.result,
+        };
+      else if (s.corrupt === "extraKey") result = { ...t.result, extra: "x" };
       // The sha256 covers what the shim hashes ({marker, result}), so each corruption fails only its own check.
       Object.assign(r, {
         result,
@@ -87,6 +85,7 @@ function receipt(t, s) {
   return r;
 }
 
+// oxlint-disable-next-line complexity -- one branch per scripted broker behaviour
 async function call(name, args) {
   const s = script();
   const state = load();
@@ -114,7 +113,7 @@ async function call(name, args) {
         : { error: "REQUEST_ID_CONFLICT" };
     // The real broker refuses a line that starts like one of its own hand-over headers.
     if (/^work instruction from /im.test(String(args.text))) return { error: "INVALID_TURN_TEXT" };
-    if (Object.values(state.turns).some((t) => t.target === args.target && OPEN.includes(t.status)))
+    if (Object.values(state.turns).some((t) => t.target === args.target && OPEN.has(t.status)))
       return { error: "PREVIOUS_TURN_UNRESOLVED" };
     if (s.dieOnSend === "before-save") process.exit(3);
     if (s.hangThenRefuse) {
@@ -202,8 +201,8 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       action: "The session has not taken it. If it is closed, resume that same session.",
       channel: "local-stdio",
     });
-    alertMinutes += 1;
     data = { ...data, claude_alerts: [alert("claude-test", "x"), alert("claude-other", "y")] };
+    alertMinutes += 1;
   }
   const result =
     typeof data.status === "string"

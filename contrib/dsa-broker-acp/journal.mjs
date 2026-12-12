@@ -65,9 +65,10 @@ export class Journal {
       const record = await this.read(name.slice(0, -5));
       if (record.target === target && OPEN_STATUSES.has(record.status)) out.push(record);
     }
-    return out.sort((a, b) =>
-      a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0,
-    );
+    return out.sort((a, b) => {
+      if (a.created_at < b.created_at) return -1;
+      return a.created_at > b.created_at ? 1 : 0;
+    });
   }
 }
 

@@ -126,6 +126,7 @@ export function turnText(prompt, nonce) {
 }
 
 // Reads and checks the config file: a regular file (not a link), owned by this user, writable by no one else.
+// oxlint-disable-next-line complexity -- one check per config key, read top to bottom
 export function readConfig(argv) {
   const problems = [];
   const at = argv.indexOf("--config");
@@ -146,7 +147,7 @@ export function readConfig(argv) {
   if (problems.length) return { config: null, problems };
   if (raw === null || typeof raw !== "object" || Array.isArray(raw))
     return { config: null, problems: ["the config must be a JSON object"] };
-  const known = [
+  const known = new Set([
     "brokerServer",
     "target",
     "stateDir",
@@ -157,9 +158,9 @@ export function readConfig(argv) {
     "readTimeoutMs",
     "brokerState",
     "kind",
-  ];
+  ]);
   for (const key of Object.keys(raw ?? {}))
-    if (!known.includes(key)) problems.push(`unknown config key ${key}`);
+    if (!known.has(key)) problems.push(`unknown config key ${key}`);
   if (raw.kind !== undefined && raw.kind !== "claude")
     problems.push("kind must be claude; the codex kind is not supported in this version");
   const absolute = (key, required) => {
@@ -373,7 +374,8 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
         // A broker child started by another agent process may still hold this send. Until that send would have
         // timed out, "not found" is not final, and a second turn could end up running after the first.
         // The absolute value keeps a record dated by a wrong clock from blocking the target for long.
-        const age = Math.abs(asked - Date.parse(record.created_at));
+        const since = asked - Date.parse(record.created_at);
+        const age = Math.abs(since);
         const limit = config.sendTimeoutMs + SEND_MARGIN_MS;
         if (
           record.status !== "open" &&
@@ -383,7 +385,7 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
           throw fail(
             "PREVIOUS_SEND_UNCERTAIN",
             `Nothing was sent. An earlier send, request ${record.request_id}, was never confirmed and may still land. ` +
-              `Try again in ${Math.ceil((limit - age) / 1000)} seconds.`,
+              `Try again in ${Math.ceil((limit - since) / 1000)} seconds.`,
             { request_id: record.request_id },
           );
         }
@@ -482,6 +484,8 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
       : `Stopped waiting before the broker confirmed request ${requestId}. If the broker stored it, the session will still carry it out. `) +
     `To stop it, tell that session directly. It is never resent; its result is shown before your next prompt is sent.`;
 
+  // One turn from start to end, kept in one place so that the order of every record and send can be read.
+  // oxlint-disable-next-line complexity
   async function prompt(params) {
     requireConfig();
     const session = sessions.get(params.sessionId);

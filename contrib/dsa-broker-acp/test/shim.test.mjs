@@ -136,7 +136,7 @@ async function waitFor(predicate, ms = 10000) {
   throw new Error("waitFor timed out");
 }
 const waitForStatusThought = (shim) =>
-  waitFor(() => chunks(shim, "agent_thought_chunk").some((t) => /^Broker status/.test(t)));
+  waitFor(() => chunks(shim, "agent_thought_chunk").some((t) => t.startsWith("Broker status")));
 
 async function newSession(shim) {
   const init = await shim.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -543,7 +543,9 @@ test(
       const next = await shim.request("session/prompt", { sessionId, prompt: text("again") });
       assert.equal(errorCode(next), "PREVIOUS_TURN_OPEN");
       assert.ok(
-        chunks(shim, "agent_thought_chunk").some((c) => /^Broker alert for claude-test/.test(c)),
+        chunks(shim, "agent_thought_chunk").some((c) =>
+          c.startsWith("Broker alert for claude-test"),
+        ),
         "the broker's alert is passed on when the earlier turn is read again",
       );
       assert.equal((await sends(ctx.brokerDir)).length, 1);
@@ -699,7 +701,7 @@ test("broker alerts are passed on as a thought", T, async () => {
       "an unchanged alert set is passed on once, with the broker's minutes and action",
     );
     assert.equal(
-      chunks(shim, "agent_thought_chunk").filter((t) => /^Broker alert/.test(t)).length,
+      chunks(shim, "agent_thought_chunk").filter((t) => t.startsWith("Broker alert")).length,
       1,
     );
     assert.ok(
@@ -973,6 +975,22 @@ test(
   },
 );
 
+async function writeRecord(ctx, requestId, status, at) {
+  await mkdir(ctx.journalDir, { mode: 0o700 });
+  const record = {
+    version: 1,
+    request_id: requestId,
+    kind: "claude",
+    target: "claude-test",
+    status,
+  };
+  await writeFile(
+    path.join(ctx.journalDir, requestId + ".json"),
+    JSON.stringify({ ...record, created_at: at, updated_at: at }),
+    { mode: 0o600 },
+  );
+}
+
 test(
   "an unconfirmed send from another agent process blocks a new prompt only for a while",
   T,
@@ -988,20 +1006,7 @@ test(
     ]) {
       const ctx = await setup();
       const at = new Date(Date.now() - age).toISOString();
-      await mkdir(ctx.journalDir, { mode: 0o700 });
-      await writeFile(
-        path.join(ctx.journalDir, earlier + ".json"),
-        JSON.stringify({
-          version: 1,
-          request_id: earlier,
-          kind: "claude",
-          target: "claude-test",
-          status,
-          created_at: at,
-          updated_at: at,
-        }),
-        { mode: 0o600 },
-      );
+      await writeRecord(ctx, earlier, status, at);
       const shim = shimFor(ctx);
       const label = `${status}, ${age} ms old`;
       try {
@@ -1026,13 +1031,14 @@ test(
 );
 
 // An agent in this process with a stub broker, so that a test decides exactly when each step happens.
-function agentInProcess(ctx, makeBroker) {
+function agentInProcess(ctx, makeBroker, options = {}) {
   const events = [];
   const agent = createAgent({
     argv: ["--config", ctx.configFile],
     peer: { notify() {}, closed: false },
     log: (record) => events.push(record.event),
     makeBroker,
+    ...options,
   });
   return { agent, events };
 }
@@ -1122,3 +1128,49 @@ test("a closing agent starts no new broker for a read it has stopped waiting for
     await ctx.cleanup();
   }
 });
+
+test(
+  "the wait for an unconfirmed send has a margin, counts from before the read, and states its length",
+  T,
+  async () => {
+    const at = Date.parse("2026-01-01T00:00:00.000Z");
+    // With a 1 s send limit the wait is 6 s. The broker's answer to the read takes 2 s of the test's clock.
+    for (const [askedAfter, seconds] of [
+      [5900, 1], // inside the margin, and over the limit only once the read has answered
+      [-2000, 8], // dated 2 s ahead: the clock has to catch up first
+    ]) {
+      const ctx = await setup({}, { sendTimeoutMs: 1000 });
+      try {
+        await writeRecord(
+          ctx,
+          "11111111-2222-4333-8444-555555555555",
+          "send_uncertain",
+          new Date(at).toISOString(),
+        );
+        let clock = at + askedAfter;
+        const tools = [];
+        const makeBroker = () => ({
+          alive: true,
+          start: async () => {},
+          close() {},
+          callTool: async (name) => {
+            tools.push(name);
+            clock += 2000;
+            return { error: "REQUEST_NOT_FOUND" };
+          },
+        });
+        const { agent } = agentInProcess(ctx, makeBroker, { now: () => clock });
+        const { sessionId } = await agent.onRequest("session/new", { cwd: "/tmp" });
+        await assert.rejects(
+          agent.onRequest("session/prompt", { sessionId, prompt: text("hello") }),
+          (error) =>
+            error.data?.code === "PREVIOUS_SEND_UNCERTAIN" &&
+            error.message.endsWith(`Try again in ${seconds} seconds.`),
+        );
+        assert.deepEqual(tools, ["claude_read_result"]);
+      } finally {
+        await ctx.cleanup();
+      }
+    }
+  },
+);
