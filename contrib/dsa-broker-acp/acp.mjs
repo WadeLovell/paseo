@@ -20,8 +20,6 @@ export class RpcError extends Error {
   }
 }
 
-const MAX_LINE_BYTES = 4 * 1024 * 1024;
-
 export class JsonRpcPeer {
   constructor({ input, output, onRequest, onNotification, onInputEnd = () => {}, log = () => {} }) {
     this.input = input;
@@ -63,7 +61,8 @@ export class JsonRpcPeer {
   async handleLine(line) {
     let message;
     try {
-      if (Buffer.byteLength(line) > MAX_LINE_BYTES) throw new Error("too large");
+      // No size cap here: the line is already in memory, and a refusal without the request's id would leave
+      // Paseo waiting for ever. An oversized or image prompt is refused by its id in the prompt handler.
       message = JSON.parse(line);
     } catch {
       this.write({

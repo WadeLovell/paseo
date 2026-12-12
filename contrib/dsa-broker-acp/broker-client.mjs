@@ -34,10 +34,19 @@ export function brokerEnv(brokerState = {}, node = process.execPath) {
 }
 
 export class BrokerClient {
-  constructor({ node, server, env, log = () => {}, spawnImpl = spawn, initTimeoutMs = 15000 }) {
+  constructor({
+    node,
+    server,
+    env,
+    version = "0",
+    log = () => {},
+    spawnImpl = spawn,
+    initTimeoutMs = 15000,
+  }) {
     this.node = node;
     this.server = server;
     this.env = env;
+    this.version = version;
     this.log = log;
     this.spawnImpl = spawnImpl;
     this.initTimeoutMs = initTimeoutMs;
@@ -78,7 +87,7 @@ export class BrokerClient {
       {
         protocolVersion: "2025-06-18",
         capabilities: {},
-        clientInfo: { name: "dsa-broker-acp", version: "0.2.0" },
+        clientInfo: { name: "dsa-broker-acp", version: this.version },
       },
       this.initTimeoutMs,
     );

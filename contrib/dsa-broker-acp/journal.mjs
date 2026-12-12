@@ -53,7 +53,7 @@ export class Journal {
       return JSON.parse(await readFile(this.file(requestId), "utf8"));
     } catch (error) {
       if (error?.code === "INVALID_REQUEST_ID") throw error;
-      throw journalError("JOURNAL_UNREADABLE");
+      throw Object.assign(journalError("JOURNAL_UNREADABLE"), { requestId });
     }
   }
 

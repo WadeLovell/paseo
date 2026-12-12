@@ -17,8 +17,12 @@
 //   hangThenRefuse: with hangSendMs, refuse with this code instead of saving
 //   startDelayMs: hold the answer to initialize this long
 //   storedMismatch: refuse every read of a completed turn with STORED_RESULT_MISMATCH
-//   corrupt: "marker" | "extraKey" | "target" | "resultType" (a self-consistent but wrong receipt)
-//   alerts: add claude_alerts to every answer
+//   corrupt: "marker" | "extraKey" | "target" | "resultType" (a self-consistent but wrong receipt), or
+//     "sha" | "requestId" (a receipt whose sha256 or request ID does not match)
+//   channel: the channel recorded on new turns (default "local-stdio"; null leaves the field out, as an older
+//     broker does)
+//   readDelayMs: hold every read this long before answering
+//   alerts: add claude_alerts to every answer, with the waiting minutes rising on each one
 //   journalDir: the shim's journal folder; each send records the journal status it found for its ID
 // At start it also records the names of the environment variables it received.
 import { createInterface } from "node:readline";
@@ -60,9 +64,12 @@ function receipt(t, s) {
     result: t.result ?? null,
     sha256: t.sha256 ?? null,
     error: t.error ?? null,
+    ...(t.channel ? { channel: t.channel } : {}),
   };
   if (t.status === "completed" && s.corrupt) {
     if (s.corrupt === "target") r.target = "claude-other";
+    else if (s.corrupt === "requestId") r.request_id = "00000000-0000-0000-0000-000000000000";
+    else if (s.corrupt === "sha") r.sha256 = sha("another result");
     else {
       const result =
         s.corrupt === "marker"
@@ -105,6 +112,8 @@ async function call(name, args) {
       return previous.text_sha256 === textSha
         ? receipt(previous, s)
         : { error: "REQUEST_ID_CONFLICT" };
+    // The real broker refuses a line that starts like one of its own hand-over headers.
+    if (/^work instruction from /im.test(String(args.text))) return { error: "INVALID_TURN_TEXT" };
     if (Object.values(state.turns).some((t) => t.target === args.target && OPEN.includes(t.status)))
       return { error: "PREVIOUS_TURN_UNRESOLVED" };
     if (s.dieOnSend === "before-save") process.exit(3);
@@ -119,6 +128,7 @@ async function call(name, args) {
       text_sha256: textSha,
       status: "queued",
       reads: 0,
+      channel: s.channel === undefined ? "local-stdio" : s.channel,
     };
     save(state);
     if (s.dieOnSend === "after-save") process.exit(3);
@@ -127,6 +137,7 @@ async function call(name, args) {
   }
   if (name === "claude_read_result") {
     logCall({ name, args: { target: args.target, request_id: args.request_id } });
+    if (s.readDelayMs) await delay(s.readDelayMs);
     const t = state.turns[key];
     if (!t) return { error: "REQUEST_NOT_FOUND" };
     t.reads += 1;
@@ -148,6 +159,7 @@ async function call(name, args) {
 }
 
 let initialized = false;
+let alertMinutes = 12;
 const out = (message) => process.stdout.write(JSON.stringify(message) + "\n");
 for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
   let msg;
@@ -179,14 +191,20 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     continue;
   }
   let data = await call(msg.params?.name, msg.params?.arguments ?? {});
-  if (script().alerts)
-    data = {
-      ...data,
-      claude_alerts: [
-        { target: "claude-test", request_id: "x", reason: "queued_too_long" },
-        { target: "claude-other", request_id: "y", reason: "queued_too_long" },
-      ],
-    };
+  if (script().alerts) {
+    const alert = (target, request_id) => ({
+      target,
+      request_id,
+      session_name: "fake-session",
+      created_at: "2026-01-01T00:00:00.000Z",
+      queued_minutes: alertMinutes,
+      reason: "ok",
+      action: "The session has not taken it. If it is closed, resume that same session.",
+      channel: "local-stdio",
+    });
+    alertMinutes += 1;
+    data = { ...data, claude_alerts: [alert("claude-test", "x"), alert("claude-other", "y")] };
+  }
   const result =
     typeof data.status === "string"
       ? {
