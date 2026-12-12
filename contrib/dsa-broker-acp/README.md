@@ -223,9 +223,9 @@ target session.** Paseo clients can also open terminals, so the daemon already t
 - **Environment.** Paseo applies a client's environment variables after the provider's own. A variable such
   as `NODE_OPTIONS` therefore reaches this agent's own Node process. That adds nothing while a Paseo client can
   also open terminals. It matters if terminals are ever withheld from clients.
-- **Alerts.** Broker alerts are passed on as a thought: a turn still waiting, with for how long, or a declined
-  turn, with its reason code. Each comes with what the broker says to do. They are passed on only for this
-  agent's own target, and only when they change.
+- **Alerts.** Broker alerts are passed on as a thought, only for this agent's own target and only when
+  they change. Each names a turn still waiting and how long it has waited, a declined turn and its reason code,
+  or a record the broker cannot read, with what the broker says to do about it.
 - **The open slot is shared.** A Claude Code session has one broker target, shared by Paseo, Duet and any
   other sender the broker accepts. A Paseo turn holds the session's single open turn until the session finishes
   it, and a declined one until the owner clears it. Other senders' alerts will also list it.
@@ -267,7 +267,7 @@ cover:
 - unresolved turns, and ones the owner has cleared since;
 - stored-result and receipt verification failures;
 - cancel, before the send, after it, and during a stalled broker call;
-- late results, including one that arrives after Paseo has closed the connection;
+- late results and cleared turns, including ones that arrive after Paseo has closed the connection;
 - a broker that does not record the channel, and one that refuses a look-alike header;
 - an unreadable journal record;
 - the per-target lock;

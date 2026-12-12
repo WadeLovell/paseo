@@ -76,6 +76,7 @@ const FRAME_MARKERS = [
   /work instruction from duet/i,
   /turn from a local client via/i,
   /turn of unknown origin via/i,
+  /turn from .{1,40} via duet-?bridge/i,
   /(duet|local client|sender)'?s turn text/i,
   /dsa_task_/i,
   /duet-inbox/i,
@@ -470,6 +471,8 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
           { request_id: record.request_id },
         );
       }
+      // Paseo has gone: nobody would be told, so the record stays open for the next prompt to report.
+      if (peer.closed) throw STOPPED;
       await journal.update(
         record.request_id,
         {
@@ -744,6 +747,12 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
           return { stopReason: "end_turn" };
         }
         if (DECLINED.has(receipt.status)) {
+          if (peer.closed) {
+            // As above: the record stays open, so the next prompt reports the decline.
+            const changes = { status: "open", broker_status: receipt.status };
+            await journal.update(requestId, changes, now);
+            return { stopReason: "cancelled" };
+          }
           await journal.update(
             requestId,
             {
