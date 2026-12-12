@@ -32,6 +32,8 @@ const CHANNEL = "local-stdio";
 // for it. Paseo kills an agent that has not stopped 10 seconds after a cancel.
 const CANCEL_GRACE_MS = 3000;
 const STOPPED = Symbol("stopped");
+// A record is dated just before its send starts, so another process gives that send this much longer.
+const SEND_MARGIN_MS = 5000;
 
 // Every turn this agent sends starts with this header, which the prompt cannot remove. It says where the text
 // came from and claims no authority either way: the broker marks each turn with the channel it came in on, and
@@ -364,21 +366,24 @@ export function createAgent({ argv, peer, log, makeBroker, now = Date.now, sleep
   async function reattach(sessionId, active) {
     let shownLate = null;
     for (const record of await openRecords()) {
+      const asked = now();
       const receipt = await orStop(active, readTurn(record.request_id));
       noteAlerts(sessionId, receipt);
       if (refused(receipt) && receipt.error === "REQUEST_NOT_FOUND") {
         // A broker child started by another agent process may still hold this send. Until that send would have
         // timed out, "not found" is not final, and a second turn could end up running after the first.
-        const age = now() - Date.parse(record.created_at);
+        // The absolute value keeps a record dated by a wrong clock from blocking the target for long.
+        const age = Math.abs(asked - Date.parse(record.created_at));
+        const limit = config.sendTimeoutMs + SEND_MARGIN_MS;
         if (
           record.status !== "open" &&
-          age < config.sendTimeoutMs &&
+          age < limit &&
           !(broker && sentBy.get(record.request_id) === broker)
         ) {
           throw fail(
-            "SEND_UNCERTAIN",
+            "PREVIOUS_SEND_UNCERTAIN",
             `Nothing was sent. An earlier send, request ${record.request_id}, was never confirmed and may still land. ` +
-              `Try again in ${Math.ceil((config.sendTimeoutMs - age) / 1000)} seconds.`,
+              `Try again in ${Math.ceil((limit - age) / 1000)} seconds.`,
             { request_id: record.request_id },
           );
         }

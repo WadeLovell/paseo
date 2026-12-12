@@ -842,13 +842,17 @@ test(
       assert.equal(record.shown_at, undefined);
       // The same holds when the next agent loses its connection while it reads the earlier turn.
       const middle = shimFor(ctx);
-      const m = await newSession(middle);
-      middle.request("session/prompt", { sessionId: m, prompt: text("next") });
-      await waitFor(
-        async () =>
-          (await calls(ctx.brokerDir)).filter((c) => c.name === "claude_read_result").length === 3,
-      );
-      await middle.close();
+      try {
+        const m = await newSession(middle);
+        middle.request("session/prompt", { sessionId: m, prompt: text("next") });
+        await waitFor(
+          async () =>
+            (await calls(ctx.brokerDir)).filter((c) => c.name === "claude_read_result").length ===
+            3,
+        );
+      } finally {
+        await middle.close();
+      }
       const [still] = await journal(ctx);
       assert.equal(still.status, "open");
       assert.equal(still.shown_at, undefined);
@@ -866,6 +870,7 @@ test(
       }
       assert.equal((await sends(ctx.brokerDir)).length, 1);
     } finally {
+      await first.close();
       await ctx.cleanup();
     }
   },
@@ -946,7 +951,7 @@ test(
           sessionId: b,
           prompt: text("next"),
         });
-        assert.equal(errorCode(reply), "SEND_UNCERTAIN", JSON.stringify(reply));
+        assert.equal(errorCode(reply), "PREVIOUS_SEND_UNCERTAIN", JSON.stringify(reply));
         assert.match(reply.error.message, /Try again in \d+ seconds/);
         assert.equal((await journal(ctx))[0].status, "send_uncertain");
         assert.equal((await sends(ctx.brokerDir)).length, 1);
@@ -969,23 +974,114 @@ test(
 );
 
 test(
-  "a cancel during a slow broker start leaves one start under way, and the next prompt uses it",
+  "an unconfirmed send from another agent process blocks a new prompt only for a while",
   T,
   async () => {
-    const ctx = await setup({ startDelayMs: 4500 });
-    const shim = shimFor(ctx);
+    const earlier = "11111111-2222-4333-8444-555555555555";
+    const minute = 60000;
+    for (const [status, age, blocked] of [
+      ["intent", 0, true],
+      ["send_uncertain", minute, true],
+      ["intent", 3 * minute, false],
+      ["send_uncertain", 3 * minute, false],
+      ["send_uncertain", -24 * 60 * minute, false], // dated by a clock that was a day ahead
+    ]) {
+      const ctx = await setup();
+      const at = new Date(Date.now() - age).toISOString();
+      await mkdir(ctx.journalDir, { mode: 0o700 });
+      await writeFile(
+        path.join(ctx.journalDir, earlier + ".json"),
+        JSON.stringify({
+          version: 1,
+          request_id: earlier,
+          kind: "claude",
+          target: "claude-test",
+          status,
+          created_at: at,
+          updated_at: at,
+        }),
+        { mode: 0o600 },
+      );
+      const shim = shimFor(ctx);
+      const label = `${status}, ${age} ms old`;
+      try {
+        const sessionId = await newSession(shim);
+        const reply = await shim.request("session/prompt", { sessionId, prompt: text("hello") });
+        const record = (await journal(ctx)).find((r) => r.request_id === earlier);
+        if (blocked) {
+          assert.equal(errorCode(reply), "PREVIOUS_SEND_UNCERTAIN", label);
+          assert.equal(record.status, status, label);
+          assert.equal((await sends(ctx.brokerDir)).length, 0, label);
+        } else {
+          assert.equal(reply.result?.stopReason, "end_turn", label + JSON.stringify(reply));
+          assert.equal(record.status, "not_sent", label);
+          assert.equal((await sends(ctx.brokerDir)).length, 1, label);
+        }
+      } finally {
+        await shim.close();
+        await ctx.cleanup();
+      }
+    }
+  },
+);
+
+// An agent in this process with a stub broker, so that a test decides exactly when each step happens.
+function agentInProcess(ctx, makeBroker) {
+  const events = [];
+  const agent = createAgent({
+    argv: ["--config", ctx.configFile],
+    peer: { notify() {}, closed: false },
+    log: (record) => events.push(record.event),
+    makeBroker,
+  });
+  return { agent, events };
+}
+
+test(
+  "a cancel during a slow broker start ends the prompt, and the next prompt waits for that start",
+  T,
+  async () => {
+    const ctx = await setup();
+    let finishStart;
+    const started = new Promise((resolve) => (finishStart = resolve));
     try {
-      const sessionId = await newSession(shim);
-      const pending = shim.request("session/prompt", { sessionId, prompt: text("hello") });
-      await waitFor(async () => (await calls(ctx.brokerDir)).some((c) => c.event === "start"));
-      shim.notify("session/cancel", { sessionId });
-      assert.equal((await pending).result?.stopReason, "cancelled");
-      const next = await shim.request("session/prompt", { sessionId, prompt: text("again") });
-      assert.equal(next.result?.stopReason, "end_turn", JSON.stringify(next));
-      assert.equal((await calls(ctx.brokerDir)).filter((c) => c.event === "start").length, 1);
-      assert.equal((await sends(ctx.brokerDir)).length, 1);
+      let made = 0;
+      const tools = [];
+      const { agent } = agentInProcess(ctx, () => {
+        made += 1;
+        return {
+          alive: true,
+          start: () => started,
+          close() {},
+          callTool: async (name, { target, request_id }) => {
+            tools.push(name);
+            const result = { marker: "DSA_TASK_" + request_id, result: "done" };
+            return {
+              target,
+              request_id,
+              status: "completed",
+              channel: "local-stdio",
+              result,
+              sha256: createHash("sha256").update(canonical(result)).digest("hex"),
+            };
+          },
+        };
+      });
+      const { sessionId } = await agent.onRequest("session/new", { cwd: "/tmp" });
+      const first = agent.onRequest("session/prompt", { sessionId, prompt: text("hello") });
+      await waitFor(async () => made === 1);
+      agent.cancelAll();
+      assert.deepEqual(await first, { stopReason: "cancelled" });
+      const second = agent.onRequest("session/prompt", { sessionId, prompt: text("again") });
+      await delay(500);
+      assert.deepEqual(tools, [], "nothing goes to a broker that has not finished starting");
+      assert.deepEqual(await journal(ctx), []);
+      finishStart();
+      assert.deepEqual(await second, { stopReason: "end_turn" });
+      assert.deepEqual(tools, ["claude_send_turn"]);
+      assert.equal(made, 1);
     } finally {
-      await shim.close();
+      finishStart();
       await ctx.cleanup();
     }
   },
@@ -994,39 +1090,27 @@ test(
 test("a closing agent starts no new broker for a read it has stopped waiting for", T, async () => {
   const ctx = await setup();
   try {
-    // In process, with a stub broker, so the read fails exactly when the test says so.
     let made = 0;
-    let failRead;
-    const reading = new Promise((resolveReading) => {
-      ctx.makeBroker = () => {
-        made += 1;
-        return {
-          alive: true,
-          start: async () => {},
-          close() {
-            this.alive = false;
-          },
-          callTool: async (name, args) => {
-            if (name === "claude_send_turn")
-              return { ...args, text: undefined, status: "queued", channel: "local-stdio" };
-            return new Promise((_, reject) => {
-              failRead = () => reject(new BrokerTransportError("BROKER_EXITED"));
-              resolveReading();
-            });
-          },
-        };
+    let failRead = null;
+    const { agent, events } = agentInProcess(ctx, () => {
+      made += 1;
+      return {
+        alive: true,
+        start: async () => {},
+        close() {
+          this.alive = false;
+        },
+        callTool: async (name, { target, request_id }) =>
+          name === "claude_send_turn"
+            ? { target, request_id, status: "queued", channel: "local-stdio" }
+            : new Promise((_, reject) => {
+                failRead = () => reject(new BrokerTransportError("BROKER_EXITED"));
+              }),
       };
-    });
-    const events = [];
-    const agent = createAgent({
-      argv: ["--config", ctx.configFile],
-      peer: { notify() {}, closed: false },
-      log: (record) => events.push(record.event),
-      makeBroker: ctx.makeBroker,
     });
     const { sessionId } = await agent.onRequest("session/new", { cwd: "/tmp" });
     const pending = agent.onRequest("session/prompt", { sessionId, prompt: text("hello") });
-    await reading;
+    await waitFor(async () => failRead !== null);
     agent.cancelAll();
     assert.deepEqual(await pending, { stopReason: "cancelled" });
     agent.close();

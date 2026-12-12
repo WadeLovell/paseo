@@ -108,9 +108,12 @@ fails with `BROKER_REFUSED` and `INVALID_TURN_TEXT`; reword it and send it again
    again:
    - one still running blocks the new prompt with `PREVIOUS_TURN_OPEN`;
    - one that finished has its result shown. The journal is kept per target, so that result can appear in
-     a different Paseo agent's conversation from the one that sent it. The new prompt then fails with `LATE_RESULT_SHOWN`, unsent,
-     so a script cannot take the earlier answer for the new prompt's. Send it again if you still want it;
-   - one the broker never received is recorded as `not_sent`.
+     a different Paseo agent's conversation from the one that sent it. The new prompt then fails with
+     `LATE_RESULT_SHOWN`, unsent, so a script cannot take the earlier answer for the new prompt's. Send it
+     again if you still want it;
+   - one whose send was never confirmed, and that the broker does not have, may still be on its way from
+     another agent process. The new prompt fails with `PREVIOUS_SEND_UNCERTAIN`, unsent, and says when to try
+     again. After that time the earlier one is recorded as `not_sent`. See "Known limit".
 7. **One agent process per target at a time.** A kernel lock per target in the journal folder covers the
    whole prompt. A second process (a second Paseo agent on the same provider) gets `TARGET_BUSY`, with
    nothing sent.
@@ -123,10 +126,11 @@ fails with `BROKER_REFUSED` and `INVALID_TURN_TEXT`; reword it and send it again
 The target lock can be released while a broker child still holds a send: when the send gets no answer within
 `sendTimeoutMs` (120 seconds by default), when the prompt is cancelled during the send, or when only this agent
 is killed just after writing it. Another agent process then finds no such request in the broker. Until
-`sendTimeoutMs` has passed since the send, it refuses its own prompt with `SEND_UNCERTAIN` and says when to try
-again. After that it records the earlier request as `not_sent`. A send stalled even longer can still land: the
-session then carries it out, its result is not shown in Paseo, and it stays in the broker's record. The broker
-never lets two turns for one target be open at the same time.
+`sendTimeoutMs` plus 5 seconds has passed since the send, it refuses its own prompt with
+`PREVIOUS_SEND_UNCERTAIN` and says when to try again. After that it records the earlier request as
+`not_sent`. A send stalled even longer can still land: the session then carries it out, its result is not
+shown in Paseo, and it stays in the broker's record. The broker never lets two turns for one target be open at
+the same time.
 
 ## Not supported: the Codex kind
 
